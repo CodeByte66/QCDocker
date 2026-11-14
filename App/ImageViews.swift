@@ -19,7 +19,7 @@ struct ImageHomeView: View {
             ImagePullTaskSection(model: model)
             Section {
                 NavigationLink {
-                    ImageMarketplaceView(model: model)
+                    DetailRoot { ImageMarketplaceView(model: model) }
                 } label: {
                     HStack(spacing: 14) {
                         IconBadge(symbol: "square.grid.2x2.fill")
@@ -44,6 +44,7 @@ struct ImageHomeView: View {
                         Spacer()
                         if let images = model.images {
                             Text("\(images.count) 个").font(.subheadline).foregroundStyle(.secondary)
+                                .contentTransition(.numericText(value: Double(images.count)))
                         }
                     }
                     if let images = model.images {
@@ -56,7 +57,7 @@ struct ImageHomeView: View {
                         } else {
                             ForEach(filteredImages, id: \.id) { image in
                                 NavigationLink {
-                                    ImageDetailView(model: model, imageID: image.id)
+                                    DetailRoot { ImageDetailView(model: model, imageID: image.id) }
                                 } label: {
                                     ImageSummaryRow(image: image)
                                 }
@@ -137,7 +138,8 @@ struct ImageDetailView: View {
                             .foregroundStyle(.secondary)
                     } else {
                         ForEach(Array(image.repoTags.enumerated()), id: \.offset) { _, tag in
-                            Text(tag).font(.subheadline).textSelection(.enabled)
+                            Label(tag, systemImage: "tag")
+                                .font(.subheadline).textSelection(.enabled)
                         }
                     }
                 }
@@ -146,6 +148,8 @@ struct ImageDetailView: View {
                                        description: Text("返回镜像列表并刷新，确认它是否已被移除或替换。"))
             }
         }
+        .animation(.snappy, value: model.imagePullTask)
+        .animation(.snappy, value: image == nil)
         .navigationTitle("镜像详情")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -197,7 +201,8 @@ struct ImageMarketplaceView: View {
                         .autocorrectionDisabled()
                         .accessibilityIdentifier("imageTag")
                     if !repository.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        Text("\(repository.trimmingCharacters(in: .whitespacesAndNewlines)):\(tag.trimmingCharacters(in: .whitespacesAndNewlines))")
+                        Label("\(repository.trimmingCharacters(in: .whitespacesAndNewlines)):\(tag.trimmingCharacters(in: .whitespacesAndNewlines))",
+                              systemImage: "shippingbox")
                             .font(.system(.subheadline, design: .monospaced))
                             .textSelection(.enabled)
                     }
@@ -211,6 +216,7 @@ struct ImageMarketplaceView: View {
         }
         .animation(.snappy, value: result)
         .animation(.snappy, value: searching)
+        .animation(.snappy, value: model.imagePullTask)
         .navigationTitle("镜像市场")
         .navigationBarTitleDisplayMode(.inline)
         .onChange(of: model.activeAddress) { _, _ in clearSearch() }
@@ -257,36 +263,51 @@ struct ImageMarketplaceView: View {
                         NavigationLink {
                             ImageRepositoryDetailView(model: model, repository: repository)
                         } label: {
-                            VStack(alignment: .leading, spacing: 7) {
-                                Text(repository.slug).font(.headline)
-                                if let description = repository.description, !description.isEmpty {
-                                    Text(description)
-                                        .font(.subheadline).foregroundStyle(.secondary).lineLimit(3)
+                            HStack(alignment: .top, spacing: 12) {
+                                IconBadge(symbol: "shippingbox.fill", color: .indigo)
+                                VStack(alignment: .leading, spacing: 7) {
+                                    Text(repository.slug).font(.headline)
+                                    if let description = repository.description, !description.isEmpty {
+                                        Text(description)
+                                            .font(.subheadline).foregroundStyle(.secondary).lineLimit(3)
+                                    }
+                                    HStack(spacing: 16) {
+                                        Label(repository.stars.map { String($0) } ?? "未知", systemImage: "star")
+                                        Label(repository.pulls ?? "未知", systemImage: "arrow.down.circle")
+                                    }
+                                    .font(.caption).foregroundStyle(.secondary)
                                 }
-                                HStack(spacing: 16) {
-                                    Label(repository.stars.map { String($0) } ?? "未知", systemImage: "star")
-                                    Label(repository.pulls ?? "未知", systemImage: "arrow.down.circle")
-                                }
-                                .font(.caption).foregroundStyle(.secondary)
                             }
                             .padding(.vertical, 4)
                         }
                     }
                 }
                 HStack {
-                    Button("上一页") { Task { await search(page: page - 1) } }
-                        .disabled(page <= 1 || model.busy || searching)
+                    Button { Task { await search(page: page - 1) } } label: {
+                        Label("上一页", systemImage: "chevron.left")
+                    }
+                    .disabled(page <= 1 || model.busy || searching)
                     Spacer()
                     Text("第 \(page) 页").font(.subheadline).foregroundStyle(.secondary)
+                        .contentTransition(.numericText(value: Double(page)))
                     Spacer()
-                    Button("下一页") { Task { await search(page: page + 1) } }
-                        .disabled(page * pageSize >= result.total || result.repositories.isEmpty || model.busy || searching)
+                    Button { Task { await search(page: page + 1) } } label: {
+                        HStack(spacing: 4) {
+                            Text("下一页")
+                            Image(systemName: "chevron.right").accessibilityHidden(true)
+                        }
+                    }
+                    .disabled(page * pageSize >= result.total || result.repositories.isEmpty || model.busy || searching)
                 }
                 .buttonStyle(.borderless)
             } header: {
                 Text("“\(submittedKeyword)” · 共 \(result.total) 个仓库")
             }
-        } else if !searching {
+        } else if searching {
+            Section {
+                ProgressView("正在搜索镜像…").frame(maxWidth: .infinity)
+            }
+        } else {
             ContentUnavailableView(didSearch ? "搜索未完成" : "搜索镜像仓库",
                                    systemImage: didSearch ? "exclamationmark.magnifyingglass" : "cube.box",
                                    description: Text(didSearch ? "请查看上方提示后重试。" : "输入关键词，查看可用镜像及版本标签。"))
@@ -335,14 +356,20 @@ private struct ImageRepositoryDetailView: View {
                                        description: Text("重新连接飞牛 NAS 后查看镜像版本。"))
             } else {
                 Section {
-                    Text(repository.slug).font(.headline).textSelection(.enabled)
-                    if let description = repository.description, !description.isEmpty {
-                        Text(description).font(.subheadline).foregroundStyle(.secondary)
+                    HStack(alignment: .top, spacing: 12) {
+                        IconBadge(symbol: "shippingbox.fill", color: .indigo)
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(repository.slug).font(.headline).textSelection(.enabled)
+                            if let description = repository.description, !description.isEmpty {
+                                Text(description).font(.subheadline).foregroundStyle(.secondary)
+                            }
+                        }
                     }
+                    .padding(.vertical, 4)
                 }
                 Section {
                     if loading {
-                        ProgressView("正在读取版本标签…")
+                        ProgressView("正在读取版本标签…").frame(maxWidth: .infinity)
                     } else if let tags {
                         if tags.isEmpty {
                             ContentUnavailableView("暂无版本标签", systemImage: "tag",
@@ -353,7 +380,7 @@ private struct ImageRepositoryDetailView: View {
                                     selectedTag = tag
                                 } label: {
                                     HStack {
-                                        Text(tag).foregroundStyle(.primary)
+                                        Label(tag, systemImage: "tag").foregroundStyle(.primary)
                                         Spacer()
                                         if selectedTag == tag {
                                             Image(systemName: "checkmark").foregroundStyle(.teal)
@@ -364,8 +391,8 @@ private struct ImageRepositoryDetailView: View {
                             }
                         }
                     } else {
-                        Text("尚未读取版本标签。")
-                            .foregroundStyle(.secondary)
+                        ContentUnavailableView("尚未读取版本标签", systemImage: "tag",
+                                           description: Text("点按右上角刷新读取版本。"))
                     }
                 } header: {
                     Text("版本标签")
@@ -374,7 +401,7 @@ private struct ImageRepositoryDetailView: View {
                 }
                 if let selectedTag {
                     Section("下载所选版本") {
-                        Text("\(repository.slug):\(selectedTag)")
+                        Label("\(repository.slug):\(selectedTag)", systemImage: "shippingbox")
                             .font(.system(.subheadline, design: .monospaced))
                             .textSelection(.enabled)
                         PullImageButton(model: model, repository: repository.slug, tag: selectedTag)
@@ -384,6 +411,8 @@ private struct ImageRepositoryDetailView: View {
         }
         .animation(.snappy, value: selectedTag)
         .animation(.snappy, value: tags)
+        .animation(.snappy, value: loading)
+        .animation(.snappy, value: model.imagePullTask)
         .sensoryFeedback(.selection, trigger: selectedTag)
         .navigationTitle("仓库详情")
         .navigationBarTitleDisplayMode(.inline)
@@ -457,15 +486,19 @@ private struct ImagePullTaskSection: View {
     var body: some View {
         if model.connected, let task = model.imagePullTask {
             Section("镜像下载任务") {
-                Text(task.reference)
+                Label(task.reference, systemImage: "shippingbox")
                     .font(.system(.subheadline, design: .monospaced))
                     .textSelection(.enabled)
                 switch task.state {
                 case .queued:
                     Label("NAS 已接受任务", systemImage: "clock")
                 case .downloading:
-                    Label("正在下载", systemImage: "arrow.down.circle")
-                        .symbolEffect(.pulse)
+                    HStack {
+                        Label("正在下载", systemImage: "arrow.down.circle")
+                            .symbolEffect(.pulse)
+                        Spacer()
+                        ProgressView()
+                    }
                 case .installed:
                     Label("本地镜像已确认", systemImage: "checkmark.circle.fill")
                         .foregroundStyle(.green)
@@ -495,6 +528,13 @@ private struct ImagePullTaskSection: View {
                     }
                     .disabled(model.busy)
                     .accessibilityIdentifier("refreshImagePullTask")
+                }
+            }
+            .sensoryFeedback(trigger: task.state) { _, state in
+                switch state {
+                case .installed: .success
+                case .failed: .error
+                default: nil
                 }
             }
         }

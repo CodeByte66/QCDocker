@@ -6,9 +6,10 @@ struct DeviceHomeView: View {
     let editCompose: () -> Void
     @Environment(\.dynamicTypeSize) private var textSize
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.verticalSizeClass) private var heightClass
     @State private var showingLogin = false
     @State private var showingHistory = false
-    @State private var wide = false // unfolded iPhone Duo inner screen, or landscape
+    @State private var wide = false // Duo inner screen, or any landscape with room for two columns
     @State private var drift = false
 
     private let cardColumns = [GridItem(.adaptive(minimum: 280), spacing: 12)]
@@ -51,7 +52,7 @@ struct DeviceHomeView: View {
             .animation(.snappy, value: model.busy)
             .animation(.snappy, value: model.containers)
         }
-        .onGeometryChange(for: Bool.self) { $0.size.width >= 600 } action: { isWide in
+        .onGeometryChange(for: Bool.self) { $0.size.width >= 520 } action: { isWide in
             withAnimation(.smooth) { wide = isWide }
         }
         .background(Color(.systemGroupedBackground))
@@ -84,26 +85,29 @@ struct DeviceHomeView: View {
     }
 
     private var hero: some View {
-        VStack(alignment: .leading, spacing: 18) {
+        let short = heightClass == .compact
+        return VStack(alignment: .leading, spacing: short ? 10 : 18) {
             HStack {
                 Label("QCDOCKER", systemImage: "shippingbox.fill")
                     .font(.caption.weight(.bold))
                     .tracking(2)
                 Spacer()
                 Image(systemName: "server.rack")
-                    .font(.system(size: 32, weight: .light))
+                    .font(.system(size: short ? 22 : 32, weight: .light))
                     .symbolEffect(.pulse, isActive: model.busy)
                     .accessibilityHidden(true)
             }
             Text(model.connected ? "你的 NAS，尽在掌握。" : "连接 NAS，\n随时掌握容器。")
                 .font(.title2.bold())
                 .fixedSize(horizontal: false, vertical: true)
-            Text(model.connected ? "查看当前状态，管理正在运行的服务。" : "为群晖与飞牛打造的原生容器管理工具。")
-                .font(.subheadline)
-                .foregroundStyle(.white.opacity(0.85))
+            if !short {
+                Text(model.connected ? "查看当前状态，管理正在运行的服务。" : "为群晖与飞牛打造的原生容器管理工具。")
+                    .font(.subheadline)
+                    .foregroundStyle(.white.opacity(0.85))
+            }
         }
         .foregroundStyle(.white)
-        .padding(24)
+        .padding(short ? 16 : 24)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background {
             ZStack {
@@ -140,7 +144,9 @@ struct DeviceHomeView: View {
             Text("可用 IP 或域名连接 NAS，也可填写群晖 QuickConnect ID 或飞牛 FN ID。")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
+        .animation(.snappy, value: model.hasSavedCredentials)
     }
 
     private var connectedDevice: some View {
@@ -149,9 +155,10 @@ struct DeviceHomeView: View {
                 IconBadge(symbol: "externaldrive.connected.to.line.below.fill")
                 Text(model.activeVendor?.rawValue ?? "NAS")
                     .font(.title3.bold())
-                Spacer()
+                Spacer(minLength: 8)
                 Label("已连接", systemImage: "checkmark.circle.fill")
                     .font(.caption.weight(.medium)).foregroundStyle(.green)
+                    .fixedSize()
                     .padding(.horizontal, 8).padding(.vertical, 3)
                     .background(Color.green.opacity(0.12), in: Capsule())
             }
@@ -273,14 +280,36 @@ struct DeviceHomeView: View {
     }
 
     private var savedLogin: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Label("已保存登录", systemImage: "key.fill").font(.headline)
-            Button("历史连接") { showingHistory = true }
-            .buttonStyle(.bordered).tint(.teal)
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 12) {
+                IconBadge(symbol: "key.fill")
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("已保存登录").font(.headline)
+                    if let latest = model.savedConnections.first {
+                        Text("\(latest.vendor.rawValue) · \(latest.destination)")
+                            .font(.caption).foregroundStyle(.secondary)
+                            .lineLimit(1).truncationMode(.middle)
+                    }
+                }
+                Spacer(minLength: 8)
+                Text(model.savedConnections.count, format: .number)
+                    .font(.subheadline.weight(.semibold)).monospacedDigit()
+                    .foregroundStyle(.teal)
+                    .padding(.horizontal, 10).padding(.vertical, 3)
+                    .background(Color.teal.opacity(0.12), in: Capsule())
+                    .contentTransition(.numericText(value: Double(model.savedConnections.count)))
+                    .accessibilityLabel("\(model.savedConnections.count) 条记录")
+            }
+            Button { showingHistory = true } label: {
+                Label("历史连接", systemImage: "clock.arrow.circlepath")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.bordered).buttonBorderShape(.roundedRectangle(radius: 12)).tint(.teal)
             .accessibilityIdentifier("connectionHistory")
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .card()
+        .transition(.opacity.combined(with: .move(edge: .top)))
     }
 }
 
@@ -288,61 +317,101 @@ private struct SavedConnectionsView: View {
     let model: ConnectionModel
     @Environment(\.dismiss) private var dismiss
     @State private var showingLogin = false
+    @State private var switching: SavedConnection.ID?
 
     var body: some View {
         NavigationStack {
             List {
                 if model.savedConnections.isEmpty {
                     ContentUnavailableView("暂无历史连接", systemImage: "clock", description: Text("登录时启用记住账号密码，即可在此切换。"))
+                        .listRowBackground(Color.clear)
+                } else {
+                    Section {
+                        ForEach(model.savedConnections, content: row)
+                    } footer: {
+                        Text("轻点切换连接；长按或左滑可检查登录信息、输入验证码或移除记录。")
+                    }
                 }
-                ForEach(model.savedConnections) { connection in
+                Section {
                     Button {
-                        let previous = model.connectionID
-                        Task {
-                            await model.switchToSavedConnection(connection.id)
-                            if model.connectionID != previous { dismiss() }
-                        }
+                        model.prepareNewConnection()
+                        showingLogin = true
                     } label: {
-                        HStack {
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text("\(connection.vendor.rawValue) · \(connection.destination)")
-                                Text(connection.username).font(.subheadline).foregroundStyle(.secondary)
-                            }
-                            Spacer(minLength: 8)
-                            if model.activeSavedConnectionID == connection.id {
-                                Image(systemName: "checkmark.circle.fill").accessibilityLabel("当前连接")
-                            }
-                        }
+                        Label("添加 NAS 连接", systemImage: "plus.circle.fill")
                     }
-                    .disabled(model.busy || model.activeSavedConnectionID == connection.id)
-                    .contextMenu {
-                        Button("检查登录信息或输入验证码", systemImage: "person.badge.key") {
-                            showingLogin = model.prepareSavedConnection(connection.id)
-                        }
-                        Button("移除此记录", systemImage: "trash", role: .destructive) {
-                            model.removeSavedConnection(connection.id)
-                        }
-                    }
+                    .disabled(model.busy)
+                    OperationStatusView(model: model)
                 }
-                Button {
-                    model.prepareNewConnection()
-                    showingLogin = true
-                } label: {
-                    Label("添加 NAS 连接", systemImage: "plus.circle")
-                }
-                .disabled(model.busy)
-                OperationStatusView(model: model)
             }
+            .animation(.snappy, value: model.savedConnections)
+            .animation(.snappy, value: model.busy)
             .navigationTitle("历史连接")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("完成") { dismiss() }.disabled(model.busy)
+                    Button { dismiss() } label: { Label("完成", systemImage: "checkmark") }.disabled(model.busy)
                 }
             }
         }
         .interactiveDismissDisabled(model.busy)
         .sheet(isPresented: $showingLogin) { NASLoginView(model: model) }
+    }
+
+    private func row(_ connection: SavedConnection) -> some View {
+        let active = model.activeSavedConnectionID == connection.id
+        return Button {
+            let previous = model.connectionID
+            switching = connection.id
+            Task {
+                await model.switchToSavedConnection(connection.id)
+                switching = nil
+                if model.connectionID != previous { dismiss() }
+            }
+        } label: {
+            HStack(spacing: 12) {
+                IconBadge(symbol: connection.mode == .direct ? "network" : "point.3.connected.trianglepath.dotted",
+                          color: active ? .green : .teal)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(connection.destination)
+                        .font(.body.weight(.medium)).foregroundStyle(Color.primary)
+                        .lineLimit(2).truncationMode(.middle)
+                    HStack(spacing: 4) {
+                        Image(systemName: "person.fill").imageScale(.small)
+                        Text("\(connection.vendor.rawValue) · \(connection.username)")
+                    }
+                    .font(.subheadline).foregroundStyle(Color.secondary)
+                }
+                Spacer(minLength: 8)
+                if switching == connection.id {
+                    ProgressView()
+                } else if active {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.title3).foregroundStyle(.green)
+                        .transition(.scale.combined(with: .opacity))
+                        .accessibilityLabel("当前连接")
+                }
+            }
+            .padding(.vertical, 2)
+            .contentShape(Rectangle())
+        }
+        .disabled(model.busy || active)
+        .contextMenu {
+            Button("检查登录信息或输入验证码", systemImage: "person.badge.key") {
+                showingLogin = model.prepareSavedConnection(connection.id)
+            }
+            Button("移除此记录", systemImage: "trash", role: .destructive) {
+                model.removeSavedConnection(connection.id)
+            }
+        }
+        .swipeActions(allowsFullSwipe: false) {
+            Button("移除此记录", systemImage: "trash", role: .destructive) {
+                model.removeSavedConnection(connection.id)
+            }
+            Button("检查登录信息或输入验证码", systemImage: "person.badge.key") {
+                showingLogin = model.prepareSavedConnection(connection.id)
+            }
+            .tint(.teal)
+        }
     }
 }
 
@@ -394,6 +463,7 @@ struct NASLoginView: View {
                 accountLogin
             }
             .disabled(model.busy)
+            .scrollDismissesKeyboard(.interactively)
             .navigationTitle("连接 NAS")
             .navigationBarTitleDisplayMode(.inline)
             .animation(.snappy, value: model.connectionMode)
@@ -402,7 +472,7 @@ struct NASLoginView: View {
             .onChange(of: model.connectionMode) { _, _ in focusedField = nil }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { dismiss() }.disabled(model.busy)
+                    Button { dismiss() } label: { Label("取消", systemImage: "xmark") }.disabled(model.busy)
                 }
                 ToolbarItemGroup(placement: .keyboard) {
                     Spacer()
@@ -458,18 +528,24 @@ struct NASLoginView: View {
     @ViewBuilder
     private var accountLogin: some View {
         Section("账号") {
-            TextField("用户名", text: $model.username)
-                .textContentType(.username).keyboardType(.asciiCapable)
-                .textInputAutocapitalization(.never).autocorrectionDisabled()
-                .focused($focusedField, equals: .username)
-                .accessibilityIdentifier("nasUsername")
-            SecureField("密码", text: $model.password)
-                .textContentType(.password).keyboardType(.asciiCapable)
-                .textInputAutocapitalization(.never).autocorrectionDisabled()
-                .focused($focusedField, equals: .password)
-            TextField("两步验证码（如需要）", text: $model.otp)
-                .textContentType(.oneTimeCode).keyboardType(.numberPad)
-                .focused($focusedField, equals: .otp)
+            Label {
+                TextField("用户名", text: $model.username)
+                    .textContentType(.username).keyboardType(.asciiCapable)
+                    .textInputAutocapitalization(.never).autocorrectionDisabled()
+                    .focused($focusedField, equals: .username)
+                    .accessibilityIdentifier("nasUsername")
+            } icon: { fieldIcon("person.fill") }
+            Label {
+                SecureField("密码", text: $model.password)
+                    .textContentType(.password).keyboardType(.asciiCapable)
+                    .textInputAutocapitalization(.never).autocorrectionDisabled()
+                    .focused($focusedField, equals: .password)
+            } icon: { fieldIcon("lock.fill") }
+            Label {
+                TextField("两步验证码（如需要）", text: $model.otp)
+                    .textContentType(.oneTimeCode).keyboardType(.numberPad)
+                    .focused($focusedField, equals: .otp)
+            } icon: { fieldIcon("number") }
         }
 
         Section {
@@ -497,17 +573,26 @@ struct NASLoginView: View {
                     if model.connected && model.connectionID != previous { dismiss() }
                 }
             } label: {
-                HStack {
-                    Spacer()
-                    if model.busy { ProgressView().padding(.trailing, 6) }
+                HStack(spacing: 8) {
+                    if model.busy { ProgressView().tint(.white) }
                     Text(model.busy ? "正在连接…" : "连接 NAS").font(.headline)
                         .contentTransition(.opacity)
-                    Spacer()
                 }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 7)
             }
+            .buttonStyle(.borderedProminent)
+            .buttonBorderShape(.roundedRectangle(radius: 16))
+            .tint(.teal)
             .disabled(destination.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                       || model.username.isEmpty || model.password.isEmpty)
+            .listRowInsets(EdgeInsets())
+            .listRowBackground(Color.clear)
         }
         OperationStatusView(model: model)
+    }
+
+    private func fieldIcon(_ symbol: String) -> some View {
+        Image(systemName: symbol).foregroundStyle(.teal).accessibilityHidden(true)
     }
 }

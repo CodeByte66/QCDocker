@@ -29,7 +29,7 @@ struct ContainerListView: View {
                     .accessibilityIdentifier("containerStatusFilter")
                 }
 
-                Section("容器 · \(visibleContainers.count)") {
+                Section {
                     if model.containers.isEmpty {
                         ContentUnavailableView("暂无容器", systemImage: "shippingbox",
                                                description: Text("NAS 返回空容器列表。也可检查当前账号的容器管理权限。"))
@@ -39,13 +39,16 @@ struct ContainerListView: View {
                     } else {
                         ForEach(visibleContainers) { container in
                             NavigationLink {
-                                ContainerDetailView(model: model, containerID: container.id)
+                                DetailRoot { ContainerDetailView(model: model, containerID: container.id) }
                             } label: {
                                 ContainerSummaryRow(container: container)
                             }
                             .accessibilityIdentifier("containerRow-\(container.id)")
                         }
                     }
+                } header: {
+                    Text("容器 · \(visibleContainers.count)")
+                        .contentTransition(.numericText())
                 }
             }
         }
@@ -91,7 +94,11 @@ struct ContainerDetailView: View {
                     ContainerSummaryRow(container: container)
                 }
                 Section("容器信息") {
-                    LabeledContent("状态") { ContainerStateLabel(state: container.state) }
+                    HStack {
+                        Text("状态")
+                        Spacer()
+                        ContainerStateLabel(state: container.state)
+                    }
                     detailField("镜像", value: container.image)
                     detailField("容器 ID", value: container.id)
                     if let startedAt = container.startedAt, !startedAt.isEmpty {
@@ -233,6 +240,8 @@ private struct ContainerConfigurationView: View {
                                        description: Text("请返回容器列表并刷新后重试。"))
             }
         }
+        .animation(.snappy, value: configuration)
+        .animation(.snappy, value: model.busy)
         .navigationTitle("容器配置")
         .navigationBarTitleDisplayMode(.inline)
         .onChange(of: container?.name) { _, _ in configuration = nil }
@@ -243,15 +252,20 @@ private struct ContainerConfigurationView: View {
             if let ports, !ports.isEmpty {
                 ForEach(ports.indices, id: \.self) { index in
                     let port = ports[index]
-                    VStack(alignment: .leading, spacing: 6) {
-                        LabeledContent("容器端口", value: [port.containerPort, port.transport].compactMap { $0 }.joined(separator: "/"))
-                        if let hostPort = port.hostPort { LabeledContent("主机端口", value: hostPort) }
-                        if let hostAddress = port.hostAddress { LabeledContent("绑定地址", value: hostAddress) }
+                    HStack(alignment: .top, spacing: 12) {
+                        IconBadge(symbol: "network", color: .blue)
+                        VStack(alignment: .leading, spacing: 6) {
+                            LabeledContent("容器端口", value: [port.containerPort, port.transport].compactMap { $0 }.joined(separator: "/"))
+                            if let hostPort = port.hostPort { LabeledContent("主机端口", value: hostPort) }
+                            if let hostAddress = port.hostAddress { LabeledContent("绑定地址", value: hostAddress) }
+                        }
+                        .monospacedDigit()
                     }
+                    .padding(.vertical, 4)
                     .textSelection(.enabled)
                 }
             } else {
-                Text(ports == nil ? "NAS 未返回端口映射信息。" : "没有端口映射。")
+                Label(ports == nil ? "NAS 未返回端口映射信息。" : "没有端口映射。", systemImage: "network.slash")
                     .foregroundStyle(.secondary)
             }
         }
@@ -262,19 +276,25 @@ private struct ContainerConfigurationView: View {
             if let mounts, !mounts.isEmpty {
                 ForEach(mounts.indices, id: \.self) { index in
                     let mount = mounts[index]
-                    VStack(alignment: .leading, spacing: 5) {
-                        Text("NAS 路径").font(.caption).foregroundStyle(.secondary)
-                        Text(mount.source)
-                        Text("容器路径").font(.caption).foregroundStyle(.secondary)
-                        Text(mount.destination)
-                        if let readOnly = mount.readOnly {
-                            Text(readOnly ? "只读" : "可读写").font(.caption).foregroundStyle(.secondary)
+                    HStack(alignment: .top, spacing: 12) {
+                        IconBadge(symbol: "externaldrive.fill", color: .indigo)
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text("NAS 路径").font(.caption).foregroundStyle(.secondary)
+                            Text(mount.source).font(.subheadline)
+                            Text("容器路径").font(.caption).foregroundStyle(.secondary)
+                            Text(mount.destination).font(.subheadline)
+                            if let readOnly = mount.readOnly {
+                                Label(readOnly ? "只读" : "可读写", systemImage: readOnly ? "lock.fill" : "pencil")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(readOnly ? Color.orange : Color.secondary)
+                            }
                         }
                     }
+                    .padding(.vertical, 4)
                     .textSelection(.enabled)
                 }
             } else {
-                Text(mounts == nil ? "NAS 未返回挂载信息。" : "没有绑定挂载。")
+                Label(mounts == nil ? "NAS 未返回挂载信息。" : "没有绑定挂载。", systemImage: "externaldrive.badge.xmark")
                     .foregroundStyle(.secondary)
             }
         }
@@ -369,6 +389,9 @@ struct ContainerLogView: View {
                                        description: Text("请确认已连接 NAS，并在容器列表中刷新后重试。"))
             }
         }
+        .animation(.snappy, value: model.busy)
+        .animation(.snappy, value: history == nil)
+        .animation(.snappy, value: liveStatus)
         .navigationTitle("容器日志")
         .navigationBarTitleDisplayMode(.inline)
         .searchable(text: $searchText, prompt: "搜索已加载的日志正文")
@@ -473,7 +496,8 @@ struct ContainerLogView: View {
                 VStack(alignment: .leading, spacing: 8) {
                     if history.total != nil {
                         Text("\(entry.created) · \(entry.stream)")
-                            .font(.caption).foregroundStyle(.secondary)
+                            .font(.caption)
+                            .foregroundStyle(entry.stream.lowercased() == "stderr" ? Color.orange : Color.secondary)
                             .textSelection(.enabled)
                     }
                     Text(entry.text.isEmpty ? "（空日志行）" : entry.displayedText)
@@ -664,7 +688,11 @@ struct ContainerStateLabel: View {
     var color: Color { isRunning ? .green : (needsAttention ? .orange : .gray) }
 
     var body: some View {
-        Label(title, systemImage: symbol)
+        // Not a Label: inside a List row a Label takes the icon column and the separator inset.
+        HStack(spacing: 4) {
+            Image(systemName: symbol)
+            Text(title)
+        }
             .font(.caption.weight(.medium))
             .foregroundStyle(color)
             .padding(.horizontal, 8).padding(.vertical, 3)

@@ -6,6 +6,8 @@ struct ConnectionView: View {
     @State private var selection = AppTab.devices
     @State private var composeDraft = ""
     @State private var showsComposeDraft = false
+    @State private var roomForColumns = false
+    @Environment(\.horizontalSizeClass) private var widthClass
 
     var body: some View {
         TabView(selection: $selection) {
@@ -13,30 +15,28 @@ struct ConnectionView: View {
                 .id(model.connectionID)
                 .tabItem { Label("设备", systemImage: "externaldrive.connected.to.line.below") }
                 .tag(AppTab.devices)
-            NavigationStack { ContainerListView(model: model) }
-                .id(model.connectionID)
+            split("选择一个容器", "shippingbox") { ContainerListView(model: model) }
                 .tabItem { Label("容器", systemImage: "shippingbox") }
                 .tag(AppTab.containers)
-            NavigationStack { ProjectListView(model: model) { showsComposeDraft = true } }
-                .id(model.connectionID)
+            split("选择一个项目", "square.stack.3d.up") { ProjectListView(model: model) { showsComposeDraft = true } }
                 .tabItem { Label("项目", systemImage: "square.stack.3d.up") }
                 .tag(AppTab.projects)
-            NavigationStack { ImageHomeView(model: model) }
-                .id(model.connectionID)
+            split("选择一个镜像", "cube.box") { ImageHomeView(model: model) }
                 .tabItem { Label("镜像", systemImage: "cube.box") }
                 .tag(AppTab.images)
             NavigationStack { AppSettingsView(model: model) }
                 .tabItem { Label("设置", systemImage: "gearshape") }
                 .tag(AppTab.settings)
         }
-        .tint(.teal)
         .sheet(isPresented: $showsComposeDraft) {
             ComposeDraftView(model: model, draft: $composeDraft)
         }
         .onChange(of: model.connected) { _, connected in
             if !connected { selection = .devices }
         }
+        .onGeometryChange(for: Bool.self) { $0.size.width >= 800 } action: { roomForColumns = $0 }
         .sensoryFeedback(.selection, trigger: selection)
+        .tint(.teal) // after .sheet so presented sheets inherit it
         .sensoryFeedback(trigger: model.connected) { _, connected in connected ? .success : nil }
     }
 }
@@ -108,13 +108,53 @@ struct RefreshButton: View {
     }
 }
 
+extension ConnectionView {
+    /// List beside its detail on the Duo inner screen; collapses to a plain stack on the outer screen.
+    private func split(_ placeholder: String, _ symbol: String,
+                       @ViewBuilder sidebar: () -> some View) -> some View {
+        NavigationSplitView(columnVisibility: .constant(.all)) {
+            sidebar().listStyle(.insetGrouped).toolbar(removing: .sidebarToggle)
+        } detail: {
+            ContentUnavailableView(placeholder, systemImage: symbol)
+        }
+        .navigationSplitViewStyle(.balanced)
+        // The inner screen in portrait is regular width but too narrow to tile two columns
+        // (the system overlays the list on a dimmed detail), so collapse to a stack there.
+        .environment(\.horizontalSizeClass, roomForColumns ? widthClass : .compact)
+        .environment(\.splitActive, roomForColumns && widthClass == .regular)
+        .id(model.connectionID)
+    }
+}
+
+extension EnvironmentValues {
+    @Entry var splitActive = false
+    /// Set in a split-view detail column: the list beside it already shows the status.
+    @Entry var hidesOperationStatus = false
+}
+
+/// Root of a page opened from a split-view list. Beside the list it needs its own stack,
+/// otherwise pages pushed from it replace it and there is no Back button.
+struct DetailRoot<Content: View>: View {
+    @Environment(\.splitActive) private var splitActive
+    @ViewBuilder var content: Content
+
+    var body: some View {
+        if splitActive {
+            NavigationStack { content }.environment(\.hidesOperationStatus, true)
+        } else {
+            content
+        }
+    }
+}
+
 private enum AppTab { case devices, containers, projects, images, settings }
 
 struct OperationStatusView: View {
     let model: ConnectionModel
+    @Environment(\.hidesOperationStatus) private var hidden
 
     var body: some View {
-        if model.busy || model.message != nil {
+        if !hidden, model.busy || model.message != nil {
             VStack(alignment: .leading, spacing: 10) {
                 if model.busy { ProgressView("正在请求 NAS…") }
                 if let message = model.message {

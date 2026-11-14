@@ -14,10 +14,27 @@ struct ProjectListView: View {
 
     var body: some View {
         List {
-            Button(action: editCompose) {
-                Label("编辑 Compose 草稿", systemImage: "doc.text")
+            Section {
+                Button(action: editCompose) {
+                    HStack(spacing: 14) {
+                        IconBadge(symbol: "doc.text.fill", color: .indigo)
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text("编辑 Compose 草稿").font(.headline).foregroundStyle(.primary)
+                            Text("编辑或导入 YAML，创建并启动项目")
+                                .font(.subheadline).foregroundStyle(.secondary)
+                        }
+                        Spacer(minLength: 8)
+                        Image(systemName: "chevron.right")
+                            .font(.footnote.weight(.semibold)).foregroundStyle(.tertiary)
+                            .accessibilityHidden(true)
+                    }
+                    .padding(.vertical, 4)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(PressableStyle())
+                .accessibilityLabel("编辑 Compose 草稿")
+                .accessibilityIdentifier("editComposeDraft")
             }
-            .accessibilityIdentifier("editComposeDraft")
 
             if !model.connected {
                 Section {
@@ -70,18 +87,9 @@ struct ProjectListView: View {
                             // The protocol does not guarantee a unique or stable project name.
                             ForEach(Array(projects.enumerated()), id: \.offset) { _, project in
                                 NavigationLink {
-                                    ProjectDetailView(model: model, project: project)
+                                    DetailRoot { ProjectDetailView(model: model, project: project) }
                                 } label: {
-                                    VStack(alignment: .leading, spacing: 6) {
-                                        Text(project.name).font(.headline)
-                                        HStack(alignment: .firstTextBaseline) {
-                                            Text(project.status.isEmpty ? "状态未提供" : project.status)
-                                            Spacer(minLength: 12)
-                                            Text(project.containerCount.map { "\($0) 个容器" } ?? "容器数量未知")
-                                        }
-                                        .font(.subheadline).foregroundStyle(.secondary)
-                                    }
-                                    .padding(.vertical, 4)
+                                    ProjectSummaryRow(project: project)
                                 }
                             }
                         }
@@ -97,10 +105,46 @@ struct ProjectListView: View {
         }
         .animation(.snappy, value: model.projects)
         .animation(.snappy, value: model.busy)
+        .animation(.snappy, value: model.connected)
         .navigationTitle("项目")
+        .refreshable {
+            guard model.connected, !model.busy else { return }
+            await model.loadProjects()
+            lastReadFailed = !model.connected
+        }
         .onChange(of: model.connected) { _, connected in
             if connected { lastReadFailed = false }
         }
+    }
+}
+
+private struct ProjectSummaryRow: View {
+    let project: ProjectSummary
+
+    var body: some View {
+        HStack(spacing: 12) {
+            // Colour only hints at the state; the text keeps the NAS's raw value.
+            IconBadge(symbol: "square.stack.3d.up.fill",
+                      color: project.status.isEmpty ? .gray : ContainerStateLabel(state: project.status).color)
+            VStack(alignment: .leading, spacing: 6) {
+                Text(project.name).font(.headline)
+                ViewThatFits(in: .horizontal) {
+                    HStack(alignment: .firstTextBaseline) { status; Spacer(minLength: 12); count }
+                    VStack(alignment: .leading, spacing: 2) { status; count }
+                }
+                .font(.subheadline).foregroundStyle(.secondary)
+            }
+        }
+        .padding(.vertical, 4)
+    }
+
+    private var status: some View {
+        Text(project.status.isEmpty ? "状态未提供" : project.status)
+    }
+
+    private var count: some View {
+        Label(project.containerCount.map { "\($0) 个容器" } ?? "容器数量未知", systemImage: "shippingbox")
+            .labelStyle(.titleAndIcon).imageScale(.small)
     }
 }
 
@@ -108,6 +152,7 @@ struct ComposeDraftView: View {
     let model: ConnectionModel
     @Binding var draft: String
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @State private var confirmsImport = false
     @State private var showsImporter = false
     @State private var showsExporter = false
@@ -118,6 +163,7 @@ struct ComposeDraftView: View {
     @State private var confirmation: DeploymentConfirmation?
     @State private var isDeploying = false
     @State private var showsDeploymentStatus = false
+    @State private var lastDeploySucceeded = false
 
     private struct DeploymentConfirmation {
         let deployment: ComposeDeployment
@@ -134,7 +180,8 @@ struct ComposeDraftView: View {
                         .keyboardType(.asciiCapable)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
-                        .frame(minHeight: 260)
+                        // Leave room for the fields below in compact-height landscape.
+                        .frame(minHeight: verticalSizeClass == .compact ? 140 : 260)
                         .accessibilityLabel("Compose YAML")
                         .accessibilityIdentifier("composeYAML")
                 } header: {
@@ -157,10 +204,24 @@ struct ComposeDraftView: View {
                         Label("保存到文件", systemImage: "square.and.arrow.down")
                     }
                     .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                } header: {
+                    Text("文件")
                 }
 
                 Section {
                     if model.connected {
+                        if let address = model.activeAddress {
+                            HStack(spacing: 12) {
+                                IconBadge(symbol: "externaldrive.fill")
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(model.activeVendor?.rawValue ?? "NAS").font(.headline)
+                                    Text(address).font(.subheadline).foregroundStyle(.secondary)
+                                        .textSelection(.enabled)
+                                }
+                            }
+                            .padding(.vertical, 2)
+                            .accessibilityElement(children: .combine)
+                        }
                         TextField("项目名称", text: $projectName)
                             .keyboardType(.asciiCapable)
                             .textInputAutocapitalization(.never)
@@ -173,12 +234,12 @@ struct ComposeDraftView: View {
                             .accessibilityIdentifier("composeParentDirectory")
                         Button(action: prepareDeployment) {
                             if isDeploying { ProgressView("正在部署…") }
-                            else { Label("创建并启动项目", systemImage: "play.fill") }
+                            else { Label("创建并启动项目", systemImage: "play.fill").fontWeight(.semibold) }
                         }
                         .disabled(model.busy || projectName.isEmpty || parentDirectory.isEmpty || draft.isEmpty)
                         .accessibilityIdentifier("deployCompose")
                     } else {
-                        Text("连接 NAS 后可以创建并启动项目。")
+                        Label("连接 NAS 后可以创建并启动项目。", systemImage: "externaldrive.badge.wifi")
                             .foregroundStyle(.secondary)
                     }
                     if showsDeploymentStatus { OperationStatusView(model: model) }
@@ -189,11 +250,17 @@ struct ComposeDraftView: View {
                 }
             }
             .disabled(isReadingFile || isDeploying)
+            .animation(.snappy, value: model.connected)
+            .animation(.snappy, value: model.busy)
+            .animation(.snappy, value: showsDeploymentStatus)
+            .sensoryFeedback(trigger: isDeploying) { wasDeploying, deploying in
+                wasDeploying && !deploying ? (lastDeploySucceeded ? .success : .error) : nil
+            }
             .navigationTitle("Compose 草稿")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("完成") { dismiss() }.disabled(isReadingFile || isDeploying)
+                    Button { dismiss() } label: { Label("完成", systemImage: "checkmark") }.disabled(isReadingFile || isDeploying)
                 }
             }
             .confirmationDialog("导入后将替换当前草稿", isPresented: $confirmsImport, titleVisibility: .visible) {
@@ -242,7 +309,7 @@ struct ComposeDraftView: View {
         showsDeploymentStatus = true
         Task {
             defer { isDeploying = false }
-            _ = await model.deployCompose(request.deployment, connectionID: request.connectionID)
+            lastDeploySucceeded = await model.deployCompose(request.deployment, connectionID: request.connectionID)
         }
     }
 
@@ -336,19 +403,31 @@ private struct ProjectDetailView: View {
     var body: some View {
         Form {
             if model.connected, model.projects?.contains(project) == true {
-                Section("项目信息") {
+                Section {
+                    HStack(spacing: 14) {
+                        IconBadge(symbol: "square.stack.3d.up.fill",
+                                  color: project.status.isEmpty ? .gray : ContainerStateLabel(state: project.status).color)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(project.name).font(.title3.weight(.semibold))
+                            Text(project.status.isEmpty ? "状态未提供" : project.status)
+                                .font(.subheadline).foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                    .accessibilityElement(children: .combine)
+                }
+                Section {
                     LabeledContent("名称") {
                         Text(project.name).multilineTextAlignment(.trailing).textSelection(.enabled)
                     }
                     LabeledContent("状态", value: project.status.isEmpty ? "未提供" : project.status)
                     LabeledContent("容器数量", value: project.containerCount.map(String.init) ?? "未知")
                     LabeledContent("平台", value: model.activeVendor?.rawValue ?? "NAS")
+                } header: {
+                    Text("项目信息")
+                } footer: {
+                    Text("此处展示最近一次读取的项目摘要。项目状态保留 NAS 返回的原值。\n新项目可在“编辑 Compose 草稿”中部署；已有项目暂不支持编辑或删除。")
                 }
-                Section {
-                    Text("此处展示最近一次读取的项目摘要。项目状态保留 NAS 返回的原值。")
-                    Text("当前仅支持查看，尚不支持部署、编辑或删除项目。")
-                }
-                .font(.footnote).foregroundStyle(.secondary)
             } else {
                 ContentUnavailableView("项目数据已失效", systemImage: "square.stack.3d.up", description: Text("请返回项目列表，连接 NAS 后重新读取。"))
             }
@@ -377,6 +456,7 @@ struct AppSettingsView: View {
                     Label(model.connected ? "已连接" : "未连接", systemImage: "circle.fill")
                         .labelStyle(.titleAndIcon).imageScale(.small)
                         .foregroundStyle(model.connected ? .green : .secondary)
+                        .contentTransition(.opacity)
                 }
                 if model.connected {
                     LabeledContent("平台", value: model.activeVendor?.rawValue ?? "NAS")
@@ -385,11 +465,13 @@ struct AppSettingsView: View {
                             Text(address).font(.subheadline).multilineTextAlignment(.trailing).textSelection(.enabled)
                         }
                     }
-                    Button("退出当前连接", role: .destructive) { confirmDisconnect = true }
+                    Button(role: .destructive) { confirmDisconnect = true } label: {
+                        Label("退出当前连接", systemImage: "rectangle.portrait.and.arrow.right")
+                    }
                         .disabled(model.busy)
                         .accessibilityIdentifier("disconnectNAS")
                 } else {
-                    Text("在连接页面登录 NAS 后开始管理。")
+                    Label("在连接页面登录 NAS 后开始管理。", systemImage: "externaldrive.badge.wifi")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
             }
@@ -404,8 +486,13 @@ struct AppSettingsView: View {
                 ))
                 .disabled(model.busy)
                 .accessibilityIdentifier("rememberCredentials")
-                LabeledContent("本机登录记录", value: "\(model.savedConnections.count) 条")
-                Button("清除全部历史连接", role: .destructive) { confirmForget = true }
+                LabeledContent("本机登录记录") {
+                    Text("\(model.savedConnections.count) 条")
+                        .contentTransition(.numericText(value: Double(model.savedConnections.count)))
+                }
+                Button(role: .destructive) { confirmForget = true } label: {
+                    Label("清除全部历史连接", systemImage: "trash")
+                }
                     .disabled(model.busy || !model.hasSavedCredentials)
                     .accessibilityIdentifier("forgetCredentials")
             } header: {
@@ -429,6 +516,7 @@ struct AppSettingsView: View {
             OperationStatusView(model: model)
         }
         .animation(.snappy, value: model.connected)
+        .animation(.snappy, value: model.savedConnections.count)
         .navigationTitle("设置")
         .confirmationDialog("清除全部历史连接？", isPresented: $confirmForget, titleVisibility: .visible) {
             Button("清除全部", role: .destructive) { model.forgetCredentials() }
