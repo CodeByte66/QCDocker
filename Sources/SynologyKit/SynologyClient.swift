@@ -17,6 +17,7 @@ public enum SynologyError: Error, LocalizedError, Equatable, Sendable {
     case composeConflict, composeDirectoryUncertain, composeCreationUncertain, composeStartUncertain
     case composeBuildFailed(Int), composeNotRunning
     case composeCreateRejected(Int), composeStartRejected(Int)
+    case composeProjectChanged, composeMembersUnavailable, composeActionFailed(Int), composeActionUnconfirmed
 
     public var errorDescription: String? {
         switch self {
@@ -44,6 +45,10 @@ public enum SynologyError: Error, LocalizedError, Equatable, Sendable {
         case .composeNotRunning: "群晖项目已创建，但尚未确认其容器全部运行。请查看项目状态。"
         case let .composeCreateRejected(code): "项目目录已创建，群晖拒绝创建项目（错误码 \(code)）。"
         case let .composeStartRejected(code): "项目已创建，群晖拒绝启动（错误码 \(code)）。请在 Container Manager 查看项目状态。"
+        case .composeProjectChanged: "群晖上的项目已变更，请刷新项目列表。"
+        case .composeMembersUnavailable: "无法核对项目的容器成员，请先刷新项目服务。"
+        case let .composeActionFailed(code): "项目操作失败（退出码 \(code)）。请在 Container Manager 查看项目日志。"
+        case .composeActionUnconfirmed: "群晖尚未确认项目及其所有容器达到目标状态。"
         }
     }
 
@@ -154,12 +159,13 @@ public actor SynologyClient {
     public func containers() async throws -> [ManagedContainer] {
         try beginOperation()
         defer { operationInProgress = false }
+        return try await readContainers().map(\.managed)
+    }
+
+    private func readContainers() async throws -> [ContainerRecord] {
         let data = try await call(api: containerAPI, version: 1, method: "list",
                                   parameters: ["type": "all", "offset": "0", "limit": "-1"])
-        return try decode(ContainerList.self, data).containers.map { item in
-            ManagedContainer(id: item.id ?? item.name, name: item.name,
-                             image: item.image, state: item.status, startedAt: item.runtime?.StartedAt)
-        }
+        return try decode(ContainerList.self, data).containers
     }
 
     public func perform(_ action: ContainerAction, on container: ManagedContainer) async throws {
@@ -205,6 +211,77 @@ public actor SynologyClient {
         try beginOperation()
         defer { operationInProgress = false }
         return try await readProjects()
+    }
+
+    public func projectContainers(id: String, name: String) async throws -> [ManagedContainer] {
+        try beginOperation()
+        defer { operationInProgress = false }
+        let project = try await readProject(id: id, name: name)
+        let ids = try memberIDs(in: project)
+        guard let members = try await readProjectContainers(ids: ids) else { throw SynologyError.composeMembersUnavailable }
+        return members.map(\.managed)
+    }
+
+    public func performProject(_ action: ComposeProjectAction, id: String, name: String) async throws {
+        try beginOperation()
+        defer { operationInProgress = false }
+        let project = try await readProject(id: id, name: name)
+        let ids = try memberIDs(in: project)
+        guard !ids.isEmpty, let members = try await readProjectContainers(ids: ids) else {
+            throw SynologyError.composeMembersUnavailable
+        }
+        let stoppedStates = ["stopped", "exited", "created"]
+        func reachedTarget(_ project: SynologyProject, _ members: [ContainerRecord]) -> Bool {
+            switch action {
+            case .start:
+                project.status.uppercased() == "RUNNING" && members.allSatisfy { $0.status.lowercased() == "running" }
+            case .stop:
+                project.status.uppercased() == "STOPPED" && members.allSatisfy { stoppedStates.contains($0.status.lowercased()) }
+            }
+        }
+        if reachedTarget(project, members) { return }
+
+        try Task.checkCancellation()
+        do {
+            try await composeAction(action.rawValue + "_stream", id: id)
+        } catch SynologyError.composeBuildFailed(let code) {
+            throw SynologyError.composeActionFailed(code)
+        } catch let error as SynologyError {
+            switch error {
+            case .apiFailure, .apiUnavailable, .sessionRejected, .notAuthenticated: throw error
+            default: break
+            }
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            // The stream can disconnect after DSM accepted the action. Reconcile by reading only.
+        }
+        for attempt in 0..<5 {
+            if attempt > 0 { try await Task.sleep(for: .seconds(1)) }
+            try Task.checkCancellation()
+            let current = try await readProject(id: id, name: name)
+            guard let currentIDs = current.containerIds else { continue }
+            guard Set(currentIDs) == ids, currentIDs.count == ids.count else {
+                throw SynologyError.composeProjectChanged
+            }
+            if let members = try await readProjectContainers(ids: ids), reachedTarget(current, members) { return }
+        }
+        throw SynologyError.composeActionUnconfirmed
+    }
+
+    private func readProject(id: String, name: String) async throws -> SynologyProject {
+        guard UUID(uuidString: id) != nil, !name.isEmpty else { throw SynologyError.invalidParameter("project") }
+        guard let project = try await readProjects().first(where: { $0.id == id && $0.name == name }) else {
+            throw SynologyError.composeProjectChanged
+        }
+        return project
+    }
+
+    private func memberIDs(in project: SynologyProject) throws -> Set<String> {
+        guard let ids = project.containerIds, !ids.contains(""), Set(ids).count == ids.count else {
+            throw SynologyError.composeMembersUnavailable
+        }
+        return Set(ids)
     }
 
     private func readProjects() async throws -> [SynologyProject] {
@@ -351,13 +428,16 @@ public actor SynologyClient {
     }
 
     private func composeContainersRunning(ids: [String]) async throws -> Bool {
-        let data = try await call(api: containerAPI, version: 1, method: "list",
-                                  parameters: ["type": "all", "offset": "0", "limit": "-1"])
-        let containers = try decode(ContainerList.self, data).containers
-        return ids.allSatisfy { id in
-            let matches = containers.filter { $0.id == id }
-            return matches.count == 1 && matches[0].status.lowercased() == "running"
-        }
+        let memberIDs = Set(ids)
+        guard !memberIDs.contains(""), memberIDs.count == ids.count else { return false }
+        return try await readProjectContainers(ids: memberIDs)?.allSatisfy { $0.status.lowercased() == "running" } == true
+    }
+
+    private func readProjectContainers(ids: Set<String>) async throws -> [ContainerRecord]? {
+        guard !ids.isEmpty else { return [] }
+        let members = try await readContainers().filter { $0.id.map(ids.contains) == true }
+        guard members.count == ids.count, Set(members.compactMap(\.id)) == ids else { return nil }
+        return members
     }
 
     private func throwComposeMutationError(_ error: any Error, uncertain: SynologyError) throws -> Never {
@@ -611,6 +691,10 @@ private struct ContainerRecord: Decodable {
     let image: String
     let status: String
     let runtime: Runtime?
+
+    var managed: ManagedContainer {
+        ManagedContainer(id: id ?? name, name: name, image: image, state: status, startedAt: runtime?.StartedAt)
+    }
 
     struct Runtime: Decodable { let StartedAt: String? }
     private enum CodingKeys: String, CodingKey { case id, name, image, imageUpper = "Image", status, runtime = "State" }

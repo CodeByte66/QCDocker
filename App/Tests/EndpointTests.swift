@@ -110,6 +110,37 @@ final class ConnectionLifecycleTests: XCTestCase {
         XCTAssertTrue(model.message?.contains("已确认容器运行") == true)
     }
 
+    func testProjectServiceLogsAndWholeProjectActionsStayOnConfirmedTarget() async throws {
+        let alpha = ManagedContainer(id: "alpha-id", name: "alpha", image: "test:1", state: "running")
+        let beta = ManagedContainer(id: "beta-id", name: "beta", image: "test:1", state: "running")
+        let log = ContainerLogEntry(created: "now", stream: "stdout", text: "alpha health")
+        let client = FakeConnectionClient(containerRows: [beta, container, alpha], logEntries: [alpha.name: [log]],
+                                          projectMemberIDs: [alpha.id, beta.id])
+        let model = model(client)
+        await model.connect()
+        await model.loadProjects()
+        let project = try XCTUnwrap(model.projects?.first)
+        let session = model.connectionID
+        let stale = await model.performProject(.stop, project: project, connectionID: UUID())
+        XCTAssertNil(stale)
+        let wrongProject = ProjectSummary(name: project.name, status: project.status,
+                                          containerCount: 2, identity: .synology("different-id"))
+        let wrong = await model.performProject(.stop, project: wrongProject, connectionID: session)
+        XCTAssertNil(wrong)
+        let members = await model.loadProjectContainers(project, connectionID: session)
+        XCTAssertEqual(members, [alpha, beta])
+        let logs = await model.loadLogs(containerID: alpha.id)
+        XCTAssertEqual(logs?.logs, [log])
+        let stopped = await model.performProject(.stop, project: project, connectionID: session)
+        XCTAssertEqual(stopped?.map(\.state), ["exited", "exited"])
+        XCTAssertTrue(model.projects?.first?.matches(project) == true)
+        let started = await model.performProject(.start, project: project, connectionID: session)
+        XCTAssertEqual(started, [alpha, beta])
+        XCTAssertTrue(model.containers.contains(container))
+        let calls = await client.projectActions
+        XCTAssertEqual(calls, [.stop, .start])
+    }
+
     func testLoginFailureClearsCredentialsAndSession() async {
         let client = FakeConnectionClient(failure: .login)
         let model = model(client)
@@ -492,7 +523,9 @@ private actor FakeConnectionClient: ConnectionClient {
     private(set) var logRequests: [(id: String, name: String, offset: Int, limit: Int)] = []
     private(set) var followedIDs: [String] = []
     private(set) var deployments: [ComposeDeployment] = []
-    private let containerRows: [ManagedContainer]
+    private(set) var projectActions: [ComposeProjectAction] = []
+    private var containerRows: [ManagedContainer]
+    private let projectMemberIDs: Set<String>
     private let logEntries: [String: [ContainerLogEntry]]
     private let logSnapshot: ContainerLogResult?
     private let actionStarted: AsyncStream<Void>.Continuation?
@@ -500,12 +533,14 @@ private actor FakeConnectionClient: ConnectionClient {
 
     init(failure: Failure? = nil, actionStarted: AsyncStream<Void>.Continuation? = nil,
          containerRows: [ManagedContainer] = [ManagedContainer(id: "test", name: "test", image: "test:1", state: "running")],
-         logEntries: [String: [ContainerLogEntry]] = [:], logSnapshot: ContainerLogResult? = nil) {
+         logEntries: [String: [ContainerLogEntry]] = [:], logSnapshot: ContainerLogResult? = nil,
+         projectMemberIDs: Set<String> = []) {
         self.failure = failure
         self.actionStarted = actionStarted
         self.containerRows = containerRows
         self.logEntries = logEntries
         self.logSnapshot = logSnapshot
+        self.projectMemberIDs = projectMemberIDs
     }
     func setFailure(_ failure: Failure) { self.failure = failure }
     func login(username: String, password: String, otp: String?) async throws {
@@ -531,7 +566,24 @@ private actor FakeConnectionClient: ConnectionClient {
     func projectSummaries() async throws -> [ProjectSummary] {
         projectCount += 1
         if failure == .projects { throw Failure.projects }
+        if !projectMemberIDs.isEmpty {
+            let status = projectActions.last == .stop ? "stopped" : "running"
+            return [ProjectSummary(name: "example", status: status, containerCount: projectMemberIDs.count,
+                                   identity: .synology("project-id"))]
+        }
         return [ProjectSummary(name: "example", status: "unknown-state", containerCount: nil)]
+    }
+    func projectContainers(for project: ProjectSummary) -> [ManagedContainer] {
+        containerRows.filter { projectMemberIDs.contains($0.id) }
+    }
+    func performProject(_ action: ComposeProjectAction, on project: ProjectSummary) throws {
+        projectActions.append(action)
+        if failure == .write { throw Failure.write }
+        containerRows = containerRows.map { row in
+            guard projectMemberIDs.contains(row.id) else { return row }
+            return ManagedContainer(id: row.id, name: row.name, image: row.image,
+                                    state: action == .start ? "running" : "exited")
+        }
     }
     func deployCompose(name: String, directory: String, yaml: String) async throws {
         deployments.append(try ComposeDeployment(name: name, directory: directory, yaml: yaml))

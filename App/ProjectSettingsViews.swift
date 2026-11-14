@@ -87,7 +87,9 @@ struct ProjectListView: View {
                             // The protocol does not guarantee a unique or stable project name.
                             ForEach(Array(projects.enumerated()), id: \.offset) { _, project in
                                 NavigationLink {
-                                    DetailRoot { ProjectDetailView(model: model, project: project) }
+                                    DetailRoot {
+                                        ProjectDetailView(model: model, project: project, connectionID: model.connectionID)
+                                    }
                                 } label: {
                                     ProjectSummaryRow(project: project)
                                 }
@@ -399,10 +401,20 @@ struct ComposeYAML: FileDocument {
 private struct ProjectDetailView: View {
     @Bindable var model: ConnectionModel
     let project: ProjectSummary
+    let connectionID: UUID
+    @State private var members: [ManagedContainer]?
+    @State private var pendingAction: ComposeProjectAction?
+
+    private var currentProject: ProjectSummary? {
+        guard model.connected, model.connectionID == connectionID else { return nil }
+        let matches = model.projects?.filter { $0.matches(project) } ?? []
+        return matches.count == 1 ? matches.first : nil
+    }
 
     var body: some View {
         Form {
-            if model.connected, model.projects?.contains(project) == true {
+            if let project = currentProject {
+                OperationStatusView(model: model).environment(\.hidesOperationStatus, false)
                 Section {
                     HStack(spacing: 14) {
                         IconBadge(symbol: "square.stack.3d.up.fill",
@@ -421,12 +433,49 @@ private struct ProjectDetailView: View {
                         Text(project.name).multilineTextAlignment(.trailing).textSelection(.enabled)
                     }
                     LabeledContent("状态", value: project.status.isEmpty ? "未提供" : project.status)
-                    LabeledContent("容器数量", value: project.containerCount.map(String.init) ?? "未知")
+                    LabeledContent("容器数量", value: (members?.count ?? project.containerCount).map(String.init) ?? "未知")
                     LabeledContent("平台", value: model.activeVendor?.rawValue ?? "NAS")
                 } header: {
                     Text("项目信息")
-                } footer: {
-                    Text("此处展示最近一次读取的项目摘要。项目状态保留 NAS 返回的原值。\n新项目可在“编辑 Compose 草稿”中部署；已有项目暂不支持编辑或删除。")
+                }
+                if project.identity != nil {
+                    Section("项目服务") {
+                        if let members {
+                            if members.isEmpty { Text("NAS 当前未返回项目容器。").foregroundStyle(.secondary) }
+                            ForEach(members) { member in
+                                VStack(alignment: .leading, spacing: 6) {
+                                    Text(member.name).font(.headline)
+                                    ContainerStateLabel(state: member.state)
+                                    if model.configurationTarget(id: member.id) != nil {
+                                        NavigationLink {
+                                            ContainerLogView(model: model, containerID: member.id)
+                                        } label: {
+                                            Label("查看容器日志", systemImage: "text.alignleft")
+                                        }
+                                        .accessibilityLabel("查看 \(member.name) 的日志")
+                                        .accessibilityIdentifier("projectContainerLogs")
+                                    }
+                                }
+                                .padding(.vertical, 3)
+                            }
+                        } else if model.busy {
+                            ProgressView("正在读取项目服务…")
+                        } else {
+                            Text("请刷新项目服务以核对状态。").foregroundStyle(.secondary)
+                        }
+                    }
+                    Section("项目操作") {
+                        ForEach(ComposeProjectAction.allCases, id: \.rawValue) { action in
+                            Button(role: action == .stop ? .destructive : nil) { pendingAction = action } label: {
+                                Label(title(action), systemImage: action == .start ? "play.fill" : "stop.fill")
+                            }
+                            .disabled(model.busy || !canPerform(action))
+                            .accessibilityIdentifier("composeProjectAction-\(action.rawValue)")
+                        }
+                    }
+                } else {
+                    Text("NAS 未提供可核对的项目标识，暂无法读取服务或执行整组操作。")
+                        .foregroundStyle(.secondary)
                 }
             } else {
                 ContentUnavailableView("项目数据已失效", systemImage: "square.stack.3d.up", description: Text("请返回项目列表，连接 NAS 后重新读取。"))
@@ -434,6 +483,45 @@ private struct ProjectDetailView: View {
         }
         .navigationTitle("项目详情")
         .navigationBarTitleDisplayMode(.inline)
+        .task { await refreshMembers() }
+        .refreshable { await refreshMembers() }
+        .toolbar {
+            if currentProject?.identity != nil {
+                ToolbarItem(placement: .topBarTrailing) {
+                    RefreshButton(title: "刷新项目服务", action: refreshMembers)
+                        .disabled(model.busy)
+                        .accessibilityIdentifier("refreshProjectContainers")
+                }
+            }
+        }
+        .confirmationDialog(pendingAction.map(title) ?? "项目操作", isPresented: Binding(
+            get: { pendingAction != nil }, set: { if !$0 { pendingAction = nil } }
+        ), titleVisibility: .visible, presenting: pendingAction) { action in
+            Button(title(action), role: action == .stop ? .destructive : nil) {
+                guard let project = currentProject, canPerform(action), !model.busy else { return }
+                Task { members = await model.performProject(action, project: project, connectionID: connectionID) }
+            }
+            Button("取消", role: .cancel) {}
+        } message: { action in
+            Text("在当前 NAS 上\(action == .start ? "启动" : "停止")项目「\(project.name)」的全部服务。")
+        }
+    }
+
+    private func refreshMembers() async {
+        guard let project = currentProject, project.identity != nil, !model.busy else { return }
+        members = await model.loadProjectContainers(project, connectionID: connectionID)
+    }
+
+    private func title(_ action: ComposeProjectAction) -> String {
+        action == .start ? "启动整个项目" : "停止整个项目"
+    }
+
+    private func canPerform(_ action: ComposeProjectAction) -> Bool {
+        guard let members, !members.isEmpty else { return false }
+        switch action {
+        case .start: return members.contains { $0.state.lowercased() != "running" }
+        case .stop: return members.contains { !["stopped", "exited", "created"].contains($0.state.lowercased()) }
+        }
     }
 }
 

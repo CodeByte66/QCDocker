@@ -55,3 +55,7 @@ public struct ContainerMount: Sendable, Equatable {
 public enum ContainerAction: String, CaseIterable, Codable, Sendable {
     case start, stop, restart
 }
+
+public enum ComposeProjectAction: String, CaseIterable, Sendable {
+    case start, stop
+}

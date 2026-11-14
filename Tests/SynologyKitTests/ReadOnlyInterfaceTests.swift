@@ -52,6 +52,88 @@ private func formFields(_ request: URLRequest) -> [String: String] {
     })
 }
 
+private func fixtureProject(status: String, ids: [String] = ["c1", "c2"]) -> String {
+    let memberIDs = ids.map { "\"\($0)\"" }.joined(separator: ",")
+    return #"{"success":true,"data":{"\#(projectID1)":{"id":"\#(projectID1)","name":"stack","status":"\#(status)","containerIds":[\#(memberIDs)]},"\#(projectID2)":{"id":"\#(projectID2)","name":"stack","status":"RUNNING","containerIds":["other"]}}}"#
+}
+
+private func fixtureContainers(status: String) -> String {
+    #"{"success":true,"data":{"containers":[{"id":"c1","name":"web","status":"\#(status)","image":"busybox:1.36.1"},{"id":"c2","name":"worker","status":"\#(status)","image":"busybox:1.36.1"},{"id":"other","name":"outside","status":"running","image":"busybox:1.36.1"}]}}"#
+}
+
+@Test func synologyProjectMembersUseExactProjectAndContainerIDs() async throws {
+    let mock = ReadOnlyDSM([(200, fixtureProject(status: "RUNNING")), (200, fixtureContainers(status: "running"))])
+    let client = await mock.client()
+    try await client.login(username: "u", password: "p")
+    let members = try await client.projectContainers(id: projectID1, name: "stack")
+    #expect(members.map(\.id) == ["c1", "c2"])
+    #expect(members.map(\.name) == ["web", "worker"])
+    #expect(await mock.requests.dropFirst(3).map(formFields).compactMap { $0["method"] } == ["list", "list"])
+}
+
+@Test(arguments: [ComposeProjectAction.start, ComposeProjectAction.stop])
+func synologyProjectActionTargetsExactIDAndConfirmsAllMembers(action: ComposeProjectAction) async throws {
+    let before = action == .start ? "stopped" : "running"
+    let after = action == .start ? "running" : "exited"
+    let mock = ReadOnlyDSM([
+        (200, fixtureProject(status: before.uppercased())), (200, fixtureContainers(status: before)),
+        (200, "data: \"Exit Code: 0\"\n"),
+        (200, fixtureProject(status: action == .start ? "RUNNING" : "STOPPED")),
+        (200, fixtureContainers(status: after))
+    ])
+    let client = await mock.client()
+    try await client.login(username: "u", password: "p")
+    try await client.performProject(action, id: projectID1, name: "stack")
+    let requests = await mock.requests.dropFirst(3)
+    #expect(requests.map(formFields).compactMap { $0["method"] } == ["list", "list", action.rawValue + "_stream", "list", "list"])
+    let mutation = try #require(requests.dropFirst(2).first)
+    #expect(formFields(mutation)["id"] == "\"\(projectID1)\"")
+    #expect(mutation.value(forHTTPHeaderField: "X-SYNO-TOKEN") == "test-csrf")
+}
+
+@Test func synologyProjectActionDoesNotReplayAfterAmbiguousAcknowledgement() async throws {
+    let mock = ReadOnlyDSM([
+        (200, fixtureProject(status: "RUNNING")), (200, fixtureContainers(status: "running")),
+        (200, "<html>proxy error</html>"),
+        (200, fixtureProject(status: "STOPPED")), (200, fixtureContainers(status: "exited"))
+    ])
+    let client = await mock.client()
+    try await client.login(username: "u", password: "p")
+    try await client.performProject(.stop, id: projectID1, name: "stack")
+    #expect(await mock.requests.dropFirst(3).map(formFields).compactMap { $0["method"] } == ["list", "list", "stop_stream", "list", "list"])
+}
+
+@Test func synologyProjectActionRefusesMissingMembersOrChangedProject() async throws {
+    let mock = ReadOnlyDSM([
+        (200, fixtureProject(status: "RUNNING")),
+        (200, fixtureProject(status: "RUNNING", ids: ["c1", "missing"])),
+        (200, fixtureContainers(status: "running"))
+    ])
+    let client = await mock.client()
+    try await client.login(username: "u", password: "p")
+    await #expect(throws: SynologyError.composeProjectChanged) {
+        try await client.performProject(.stop, id: projectID1, name: "renamed")
+    }
+    await #expect(throws: SynologyError.composeMembersUnavailable) {
+        try await client.performProject(.stop, id: projectID1, name: "stack")
+    }
+    #expect(await mock.requests.dropFirst(3).map(formFields).compactMap { $0["method"] } == ["list", "list", "list"])
+}
+
+@Test func synologyProjectActionDoesNotAcceptChangedMembership() async throws {
+    let mock = ReadOnlyDSM([
+        (200, fixtureProject(status: "RUNNING")), (200, fixtureContainers(status: "running")),
+        (200, "data: \"Exit Code: 0\"\n"),
+        (200, fixtureProject(status: "STOPPED", ids: ["c1", "other"]))
+    ])
+    let client = await mock.client()
+    try await client.login(username: "u", password: "p")
+    await #expect(throws: SynologyError.composeProjectChanged) {
+        try await client.performProject(.stop, id: projectID1, name: "stack")
+    }
+    #expect(await mock.requests.dropFirst(3).map(formFields).compactMap { $0["method"] } == ["list", "list", "stop_stream", "list"])
+}
+
 @Test func synologyComposeCreatesAndStartsOnlyItsOwnProjectThenVerifiesRunningContainers() async throws {
     let mock = ReadOnlyDSM(composePreparation + composeCreation + [
         (200, "data: \"Started probe\\nExit Code: 0\"\n"),

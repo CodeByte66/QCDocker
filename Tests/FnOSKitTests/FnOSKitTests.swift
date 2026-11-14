@@ -275,7 +275,8 @@ actor SimulatedNAS: FnOSTransport {
         switch method {
         case "appcgi.dockermgr.containerList": expectedStream = .containers
         case "appcgi.dockermgr.imageList": expectedStream = .images
-        case "appcgi.dockermgr.composeBuild", "file.download": expectedStream = .composeAction
+        case "appcgi.dockermgr.composeBuild", "appcgi.dockermgr.composeStart", "appcgi.dockermgr.composeStop", "file.download":
+            expectedStream = .composeAction
         case "file.ls": expectedStream = .files
         default: expectedStream = nil
         }

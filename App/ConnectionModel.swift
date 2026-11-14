@@ -14,6 +14,8 @@ protocol ConnectionClient: AnyObject, Sendable {
     func perform(_ action: ContainerAction, on container: ManagedContainer) async throws
     func logout() async throws
     func projectSummaries() async throws -> [ProjectSummary]
+    func projectContainers(for project: ProjectSummary) async throws -> [ManagedContainer]
+    func performProject(_ action: ComposeProjectAction, on project: ProjectSummary) async throws
     func deployCompose(name: String, directory: String, yaml: String) async throws
     func configuration(for container: ManagedContainer) async throws -> ManagedContainerConfiguration
     func logs(for container: ManagedContainer, offset: Int, limit: Int) async throws -> ContainerLogResult
@@ -33,9 +35,20 @@ struct ContainerLogResult: Sendable {
 }
 
 struct ProjectSummary: Sendable, Equatable {
+    enum Identity: Hashable, Sendable {
+        case synology(String)
+        case fnos(String)
+    }
+
     let name: String
     let status: String
     let containerCount: Int?
+    var identity: Identity? = nil
+
+    func matches(_ other: Self) -> Bool {
+        guard let identity else { return self == other }
+        return identity == other.identity && name == other.name
+    }
 }
 
 struct ManagedImage: Sendable, Equatable {
@@ -73,7 +86,16 @@ struct ImagePullTask: Sendable, Equatable {
 
 extension SynologyClient: ConnectionClient {
     func projectSummaries() async throws -> [ProjectSummary] {
-        try await projects().map { ProjectSummary(name: $0.name, status: $0.status, containerCount: $0.containerIds?.count) }
+        try await projects().map { ProjectSummary(name: $0.name, status: $0.status, containerCount: $0.containerIds?.count,
+                                                  identity: .synology($0.id)) }
+    }
+    func projectContainers(for project: ProjectSummary) async throws -> [ManagedContainer] {
+        guard case .synology(let id) = project.identity else { throw ConnectionError.projectUnavailable }
+        return try await projectContainers(id: id, name: project.name)
+    }
+    func performProject(_ action: ComposeProjectAction, on project: ProjectSummary) async throws {
+        guard case .synology(let id) = project.identity else { throw ConnectionError.projectUnavailable }
+        try await performProject(action, id: id, name: project.name)
     }
     func configuration(for container: ManagedContainer) async throws -> ManagedContainerConfiguration {
         try await configuration(containerName: container.name)
@@ -88,7 +110,16 @@ extension SynologyClient: ConnectionClient {
 }
 extension FnOSClient: ConnectionClient {
     func projectSummaries() async throws -> [ProjectSummary] {
-        try await projects().map { ProjectSummary(name: $0.name, status: $0.status, containerCount: $0.totalContainers) }
+        try await projects().map { ProjectSummary(name: $0.name, status: $0.status, containerCount: $0.totalContainers,
+                                                  identity: $0.configFile.map(ProjectSummary.Identity.fnos)) }
+    }
+    func projectContainers(for project: ProjectSummary) async throws -> [ManagedContainer] {
+        guard case .fnos(let configFile) = project.identity else { throw ConnectionError.projectUnavailable }
+        return try await projectContainers(name: project.name, configFile: configFile)
+    }
+    func performProject(_ action: ComposeProjectAction, on project: ProjectSummary) async throws {
+        guard case .fnos(let configFile) = project.identity else { throw ConnectionError.projectUnavailable }
+        try await performProject(action, name: project.name, configFile: configFile)
     }
     func configuration(for container: ManagedContainer) async throws -> ManagedContainerConfiguration {
         try await configuration(containerID: container.id)
@@ -318,6 +349,64 @@ final class ConnectionModel {
             await clearConnection()
             message = "读取项目列表失败：\(error.localizedDescription)\n请重新登录后重试。"
         }
+    }
+
+    func loadProjectContainers(_ project: ProjectSummary, connectionID: UUID) async -> [ManagedContainer]? {
+        guard !busy, let client = projectClient(for: project, connectionID: connectionID) else { return nil }
+        busy = true
+        message = nil
+        defer { busy = false }
+        do {
+            return try await readProjectContainers(project, from: client)
+        } catch is CancellationError {
+            return nil
+        } catch {
+            if !Task.isCancelled { message = "读取项目服务失败：\(error.localizedDescription)" }
+            return nil
+        }
+    }
+
+    func performProject(_ action: ComposeProjectAction, project: ProjectSummary,
+                        connectionID: UUID) async -> [ManagedContainer]? {
+        guard !busy, !Task.isCancelled, let client = projectClient(for: project, connectionID: connectionID) else { return nil }
+        busy = true
+        message = nil
+        defer { busy = false }
+        let verb = action == .start ? "启动" : "停止"
+        do {
+            try await client.performProject(action, on: project)
+        } catch {
+            message = "项目\(verb)未确认：\(error.localizedDescription)\n请刷新项目服务并核对实际状态后再操作。"
+            return nil
+        }
+        do {
+            projects = try await client.projectSummaries()
+            let members = try await readProjectContainers(project, from: client)
+            message = "NAS 已确认项目 \(project.name) 的容器已\(verb)。"
+            return members
+        } catch {
+            message = "NAS 已确认项目\(verb)，但服务列表刷新失败。请重新读取项目服务。"
+            return nil
+        }
+    }
+
+    private func projectClient(for project: ProjectSummary, connectionID: UUID) -> (any ConnectionClient)? {
+        guard connected, self.connectionID == connectionID, project.identity != nil,
+              projects?.filter({ $0.matches(project) }).count == 1 else { return nil }
+        return client
+    }
+
+    private func readProjectContainers(_ project: ProjectSummary, from client: any ConnectionClient) async throws -> [ManagedContainer] {
+        let members = try await client.projectContainers(for: project)
+        let updated = try await client.containers()
+        try Task.checkCancellation()
+        let memberIDs = Set(members.map(\.id))
+        let verified = updated.filter { memberIDs.contains($0.id) }
+        guard members.count == memberIDs.count, verified.count == members.count,
+              Set(verified.map(\.id)) == memberIDs else { throw ConnectionError.projectUnavailable }
+        containers = updated
+        containersUpdatedAt = Date()
+        return verified.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
     func deployCompose(_ deployment: ComposeDeployment, connectionID: UUID) async -> Bool {
@@ -814,7 +903,7 @@ func validatedEndpoint(_ text: String, allowHTTP: Bool) throws -> URL {
 
 enum ConnectionError: LocalizedError {
     case invalidEndpoint, invalidFNID, invalidConnectionMode, loginInputChanged, vendorPortalAddress
-    case disconnected, imagesUnavailable, liveLogsUnavailable, composeUnavailable
+    case disconnected, imagesUnavailable, liveLogsUnavailable, composeUnavailable, projectUnavailable
     var errorDescription: String? {
         switch self {
         case .invalidEndpoint: "请输入完整 HTTPS 地址（可含端口），不要包含账号、密码或页面路径。HTTP 必须显式开启。"
@@ -826,6 +915,7 @@ enum ConnectionError: LocalizedError {
         case .imagesUnavailable: "镜像功能尚未接入当前连接。"
         case .liveLogsUnavailable: "当前连接或容器已变更，请返回容器列表重试。"
         case .composeUnavailable: "当前连接不支持 Compose 部署。"
+        case .projectUnavailable: "无法确认当前项目或服务的身份，请刷新项目列表。"
         }
     }
 }

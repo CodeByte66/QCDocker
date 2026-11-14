@@ -12,6 +12,7 @@ public enum FnOSError: Error, LocalizedError, Equatable {
     case imageResponseMismatch(String), invalidImageRequest, imageAlreadyPresent, imagePullAlreadyExists
     case invalidLogContainerID, logAuthenticationUnavailable, logHTTPStatus(Int), logUnexpectedHTML, invalidLogResponse, logRequestFailed, logOpenTimeout
     case composeUploadUnavailable, composeDestinationExists, composeUploadRejected, composeDeploymentUnconfirmed
+    case composeProjectChanged, composeProjectHasNoContainers, composeProjectActionUnconfirmed
     case composeStageFailed(String, Int?)
     public var errorDescription: String? {
         switch self {
@@ -36,6 +37,9 @@ public enum FnOSError: Error, LocalizedError, Equatable {
         case .composeDestinationExists: "NAS 上已存在同名项目或文件，请更换项目名。"
         case .composeUploadRejected: "飞牛未确认 Compose 文件上传完成。"
         case .composeDeploymentUnconfirmed: "飞牛尚未确认本次项目的容器全部运行。请在 NAS 上核对，避免重复部署。"
+        case .composeProjectChanged: "飞牛项目标识或容器列表已变更，请刷新项目后重试。"
+        case .composeProjectHasNoContainers: "此 Compose 项目没有已创建的容器。"
+        case .composeProjectActionUnconfirmed: "飞牛尚未确认该项目的全部容器已达到目标状态。"
         case .composeStageFailed(let stage, let code):
             "飞牛 Compose 部署在\(stage)阶段未完成\(code.map { "（错误码：\($0)）" } ?? "")。目录或项目可能已创建，请先在 NAS 上核对。"
         case .invalidOTP: "验证码必须是 6 位数字。"
@@ -161,6 +165,86 @@ public actor FnOSClient {
             await reset()
             throw error
         }
+    }
+
+    public func projectContainers(name: String, configFile: String) async throws -> [ManagedContainer] {
+        guard !busy else { throw FnOSError.busy }
+        guard secret != nil else { throw FnOSError.notAuthenticated }
+        busy = true
+        defer { busy = false }
+        do {
+            return try await verifiedProjectContainers(name: name, configFile: configFile)
+        } catch FnOSError.composeProjectChanged {
+            throw FnOSError.composeProjectChanged
+        } catch FnOSError.rejected(let code) {
+            throw FnOSError.rejected(code)
+        } catch {
+            await reset()
+            throw error
+        }
+    }
+
+    public func performProject(_ action: ComposeProjectAction, name: String, configFile: String) async throws {
+        guard !busy else { throw FnOSError.busy }
+        guard secret != nil else { throw FnOSError.notAuthenticated }
+        busy = true
+        defer { busy = false }
+        do {
+            let before = try await verifiedProjectContainers(name: name, configFile: configFile)
+            guard !before.isEmpty else { throw FnOSError.composeProjectHasNoContainers }
+            let ids = Set(before.map(\.id))
+            let unstarted = Set(before.filter { $0.state.lowercased() == "created" }.map(\.id))
+            func reachedTarget(_ members: [ManagedContainer]) -> Bool {
+                members.allSatisfy { member in
+                    let state = member.state.lowercased()
+                    switch action {
+                    case .start: return state == "running"
+                    case .stop:
+                        // A never-started member can stay created while Compose stops its siblings.
+                        return ["exited", "stopped"].contains(state) || (state == "created" && unstarted.contains(member.id))
+                    }
+                }
+            }
+            if reachedTarget(before) { return }
+            try Task.checkCancellation()
+            let method = action == .start ? "composeStart" : "composeStop"
+            _ = try await exchange(["req": "appcgi.dockermgr." + method, "project_name": name],
+                                   signed: true, collecting: .composeAction)
+            for attempt in 0..<5 {
+                if attempt > 0 { try await Task.sleep(for: .seconds(1)) }
+                let after = try await verifiedProjectContainers(name: name, configFile: configFile)
+                guard Set(after.map(\.id)) == ids else { throw FnOSError.composeProjectChanged }
+                if reachedTarget(after) { return }
+            }
+            throw FnOSError.composeProjectActionUnconfirmed
+        } catch let error as FnOSError where [.composeProjectChanged, .composeProjectHasNoContainers,
+                                             .composeProjectActionUnconfirmed].contains(error) {
+            throw error
+        } catch FnOSError.rejected(let code) {
+            throw FnOSError.rejected(code)
+        } catch {
+            // The native command has no idempotency key. Leave a lost reply to explicit readback.
+            await reset()
+            throw error
+        }
+    }
+
+    private func verifiedProjectContainers(name: String, configFile: String) async throws -> [ManagedContainer] {
+        guard name.range(of: #"\A[a-z0-9][a-z0-9_-]*\z"#, options: .regularExpression) != nil,
+              let path = FnOSProjectMembership.canonicalPath(configFile) else {
+            throw FnOSError.composeProjectChanged
+        }
+        func verifyIdentity() async throws -> FnOSProject {
+            let reply = try await exchange(["req": "appcgi.dockermgr.composeList"], signed: true)
+            return try FnOSProjectMembership.verify(try Self.decodeProjects(reply), name: name, path: path)
+        }
+        _ = try await verifyIdentity()
+        let response = try await exchange(["req": "appcgi.dockermgr.composeContainers", "project_name": name], signed: true)
+        let members = try FnOSProjectMembership.decode(response, name: name)
+        // The native roster and commands accept only the name. Recheck the stored path after the roster read.
+        let project = try await verifyIdentity()
+        guard project.totalContainers == members.count else { throw FnOSError.composeProjectChanged }
+        return members
     }
 
     public func deployCompose(name: String, directory: String, yaml: String) async throws {

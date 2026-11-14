@@ -1,13 +1,13 @@
 import Foundation
 
-/// A read-only projection; names are not guaranteed to be stable or unique identities.
+/// A project snapshot. The stored config path can disambiguate the name within a session.
 public struct FnOSProject: Sendable, Equatable, Decodable {
     public let name: String
     public let status: String
     public let totalContainers: Int
     public let runningContainers: Int?
     public let exitedContainers: Int?
-    let configFile: String?
+    public let configFile: String?
 
     private enum CodingKeys: String, CodingKey {
         case name = "Name", status = "Status", containers = "Containers", configFile = "ConfigFiles"
