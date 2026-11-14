@@ -18,7 +18,7 @@ struct ConnectionView: View {
             split("选择一个容器", "shippingbox") { ContainerListView(model: model) }
                 .tabItem { Label("容器", systemImage: "shippingbox") }
                 .tag(AppTab.containers)
-            split("选择一个项目", "square.stack.3d.up") { ProjectListView(model: model) { showsComposeDraft = true } }
+            projectsTab
                 .tabItem { Label("项目", systemImage: "square.stack.3d.up") }
                 .tag(AppTab.projects)
             split("选择一个镜像", "cube.box") { ImageHomeView(model: model) }
@@ -38,6 +38,21 @@ struct ConnectionView: View {
         .sensoryFeedback(.selection, trigger: selection)
         .tint(.teal) // after .sheet so presented sheets inherit it
         .sensoryFeedback(trigger: model.connected) { _, connected in connected ? .success : nil }
+    }
+
+    private var projectsTab: some View {
+        Group {
+            if roomForColumns && widthClass == .regular {
+                split("选择一个项目", "square.stack.3d.up") { projects }
+            } else {
+                NavigationStack { projects }
+            }
+        }
+        .id(model.connectionID)
+    }
+
+    private var projects: some View {
+        ProjectListView(model: model) { showsComposeDraft = true }
     }
 }
 

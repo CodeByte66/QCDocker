@@ -324,11 +324,11 @@ final class ConnectionModel {
     }
 
     func perform(_ action: ContainerAction, container: ManagedContainer) async {
-        guard !busy, connected, let client, containers.contains(where: { $0.id == container.id }) else { return }
+        guard !busy, let client, let target = configurationTarget(id: container.id) else { return }
         busy = true
         defer { busy = false }
         do {
-            try await client.perform(action, on: container)
+            try await client.perform(action, on: target)
             containers = try await client.containers()
             containersUpdatedAt = Date()
             message = "已提交\(action.displayName)，并重新读取状态；请检查容器是否达到预期状态。"
@@ -352,11 +352,15 @@ final class ConnectionModel {
     }
 
     func loadProjectContainers(_ project: ProjectSummary, connectionID: UUID) async -> [ManagedContainer]? {
-        guard !busy, let client = projectClient(for: project, connectionID: connectionID) else { return nil }
+        guard !busy, !Task.isCancelled, let client = projectClient(for: project, connectionID: connectionID) else { return nil }
         busy = true
         message = nil
         defer { busy = false }
         do {
+            let summaries = try await client.projectSummaries()
+            try Task.checkCancellation()
+            projects = summaries
+            guard summaries.filter({ $0.matches(project) }).count == 1 else { throw ConnectionError.projectUnavailable }
             return try await readProjectContainers(project, from: client)
         } catch is CancellationError {
             return nil

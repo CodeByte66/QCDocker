@@ -404,6 +404,7 @@ private struct ProjectDetailView: View {
     let connectionID: UUID
     @State private var members: [ManagedContainer]?
     @State private var pendingAction: ComposeProjectAction?
+    @State private var needsAppearanceRefresh = false
 
     private var currentProject: ProjectSummary? {
         guard model.connected, model.connectionID == connectionID else { return nil }
@@ -443,20 +444,24 @@ private struct ProjectDetailView: View {
                         if let members {
                             if members.isEmpty { Text("NAS 当前未返回项目容器。").foregroundStyle(.secondary) }
                             ForEach(members) { member in
-                                VStack(alignment: .leading, spacing: 6) {
-                                    Text(member.name).font(.headline)
-                                    ContainerStateLabel(state: member.state)
-                                    if model.configurationTarget(id: member.id) != nil {
-                                        NavigationLink {
-                                            ContainerLogView(model: model, containerID: member.id)
-                                        } label: {
-                                            Label("查看容器日志", systemImage: "text.alignleft")
-                                        }
-                                        .accessibilityLabel("查看 \(member.name) 的日志")
-                                        .accessibilityIdentifier("projectContainerLogs")
+                                if model.configurationTarget(id: member.id) != nil {
+                                    NavigationLink {
+                                        ContainerDetailView(model: model, containerID: member.id, connectionID: connectionID)
+                                            .environment(\.hidesOperationStatus, false)
+                                    } label: {
+                                        serviceLabel(member)
                                     }
+                                    .accessibilityIdentifier("projectService-\(member.id)")
+                                    NavigationLink {
+                                        ContainerLogView(model: model, containerID: member.id)
+                                    } label: {
+                                        Label("查看容器日志", systemImage: "text.alignleft")
+                                    }
+                                    .accessibilityLabel("查看 \(member.name) 的日志")
+                                    .accessibilityIdentifier("projectContainerLogs")
+                                } else {
+                                    serviceLabel(member)
                                 }
-                                .padding(.vertical, 3)
                             }
                         } else if model.busy {
                             ProgressView("正在读取项目服务…")
@@ -483,7 +488,15 @@ private struct ProjectDetailView: View {
         }
         .navigationTitle("项目详情")
         .navigationBarTitleDisplayMode(.inline)
-        .task { await refreshMembers() }
+        .task {
+            needsAppearanceRefresh = true
+            await refreshOnAppearance()
+        }
+        .onDisappear { needsAppearanceRefresh = false }
+        .onChange(of: model.busy) { _, busy in
+            // Returning during a container action leaves the refresh pending until it finishes.
+            if !busy && needsAppearanceRefresh { Task { await refreshOnAppearance() } }
+        }
         .refreshable { await refreshMembers() }
         .toolbar {
             if currentProject?.identity != nil {
@@ -507,9 +520,25 @@ private struct ProjectDetailView: View {
         }
     }
 
+    private func serviceLabel(_ member: ManagedContainer) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(member.name).font(.headline)
+            ContainerStateLabel(state: member.state)
+        }
+        .padding(.vertical, 3)
+        .accessibilityElement(children: .combine)
+    }
+
+    private func refreshOnAppearance() async {
+        guard needsAppearanceRefresh, !model.busy, !Task.isCancelled else { return }
+        needsAppearanceRefresh = false
+        await refreshMembers()
+    }
+
     private func refreshMembers() async {
         guard let project = currentProject, project.identity != nil, !model.busy else { return }
-        members = await model.loadProjectContainers(project, connectionID: connectionID)
+        let updated = await model.loadProjectContainers(project, connectionID: connectionID)
+        if !Task.isCancelled { members = updated }
     }
 
     private func title(_ action: ComposeProjectAction) -> String {

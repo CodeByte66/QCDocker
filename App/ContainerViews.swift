@@ -77,17 +77,27 @@ struct ContainerListView: View {
 struct ContainerDetailView: View {
     let model: ConnectionModel
     let containerID: String
+    private let connectionID: UUID
     @State private var pendingAction: ContainerAction?
+
+    init(model: ConnectionModel, containerID: String, connectionID: UUID? = nil) {
+        self.model = model
+        self.containerID = containerID
+        self.connectionID = connectionID ?? model.connectionID
+    }
+
+    private var isCurrentConnection: Bool { model.connected && model.connectionID == connectionID }
 
     // Keep only the identity in navigation state; refresh and actions replace the model's records.
     private var currentContainer: ManagedContainer? {
-        model.containers.first { $0.id == containerID }
+        guard isCurrentConnection else { return nil }
+        return model.configurationTarget(id: containerID)
     }
 
     var body: some View {
         List {
             OperationStatusView(model: model)
-            if !model.connected {
+            if !isCurrentConnection {
                 ContentUnavailableView("连接已结束", systemImage: "network.slash",
                                        description: Text("重新连接 NAS 后，再查看最新状态。当前无法操作容器。"))
             } else if let container = currentContainer {
@@ -100,14 +110,12 @@ struct ContainerDetailView: View {
                     if let startedAt = container.startedAt, !startedAt.isEmpty {
                         detailField("最近启动时间", value: startedAt)
                     }
-                    if model.configurationTarget(id: containerID) != nil {
-                        NavigationLink {
-                            ContainerConfigurationView(model: model, containerID: containerID)
-                        } label: {
-                            Label("查看端口和挂载", systemImage: "slider.horizontal.3")
-                        }
-                        .accessibilityIdentifier("containerConfiguration")
+                    NavigationLink {
+                        ContainerConfigurationView(model: model, containerID: containerID)
+                    } label: {
+                        Label("查看端口和挂载", systemImage: "slider.horizontal.3")
                     }
+                    .accessibilityIdentifier("containerConfiguration")
                 }
                 Section {
                     ForEach(ContainerAction.allCases, id: \.rawValue) { action in
@@ -125,22 +133,16 @@ struct ContainerDetailView: View {
                     Text("操作前会再次确认目标。提交后重新读取 NAS 状态，请核对是否达到预期。")
                 }
                 Section("日志") {
-                    if model.configurationTarget(id: containerID) != nil {
-                        NavigationLink {
-                            ContainerLogView(model: model, containerID: containerID)
-                        } label: {
-                            Label("查看容器日志", systemImage: "text.alignleft")
-                        }
-                        .accessibilityIdentifier("containerLogs")
-                    } else {
-                        Label("当前无法读取日志", systemImage: "text.alignleft")
-                        Text("当前容器无法唯一识别。请刷新容器列表。")
-                            .font(.footnote).foregroundStyle(.secondary)
+                    NavigationLink {
+                        ContainerLogView(model: model, containerID: containerID)
+                    } label: {
+                        Label("查看容器日志", systemImage: "text.alignleft")
                     }
+                    .accessibilityIdentifier("containerLogs")
                 }
             } else {
-                ContentUnavailableView("容器已不在当前列表", systemImage: "shippingbox",
-                                       description: Text("它可能已被删除或替换。返回容器列表并刷新后再查看。"))
+                ContentUnavailableView("当前无法确认容器", systemImage: "shippingbox",
+                                       description: Text("容器可能已移除或无法唯一识别，请刷新列表后再查看。"))
             }
         }
         .animation(.snappy, value: model.busy)
@@ -150,7 +152,7 @@ struct ContainerDetailView: View {
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 RefreshButton(title: "刷新状态") { await model.refresh() }
-                .disabled(!model.connected || model.busy)
+                .disabled(!canPerform)
             }
         }
         .confirmationDialog(
@@ -187,7 +189,7 @@ struct ContainerDetailView: View {
         return "\(action.displayName)「\(container.name)」？"
     }
 
-    private var canPerform: Bool { model.connected && !model.busy }
+    private var canPerform: Bool { isCurrentConnection && !model.busy }
 
     private func actionIcon(_ action: ContainerAction) -> String {
         switch action {

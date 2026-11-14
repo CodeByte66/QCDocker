@@ -141,6 +141,52 @@ final class ConnectionLifecycleTests: XCTestCase {
         XCTAssertEqual(calls, [.stop, .start])
     }
 
+    func testSingleProjectServiceActionsRefreshMembersAndProjectStatus() async throws {
+        let alpha = ManagedContainer(id: "alpha-id", name: "alpha", image: "test:1", state: "running")
+        let beta = ManagedContainer(id: "beta-id", name: "beta", image: "test:1", state: "running")
+        let client = FakeConnectionClient(containerRows: [beta, container, alpha], projectMemberIDs: [alpha.id, beta.id])
+        let model = model(client)
+        await model.connect()
+        await model.loadProjects()
+        let project = try XCTUnwrap(model.projects?.first)
+        let session = model.connectionID
+        let members = await model.loadProjectContainers(project, connectionID: session)
+        let selected = try XCTUnwrap(members?.first)
+        XCTAssertEqual(selected, alpha)
+
+        let configuration = await model.loadConfiguration(containerID: selected.id)
+        XCTAssertNotNil(configuration)
+        let inspected = await client.configurationRequests
+        XCTAssertEqual(inspected, [alpha])
+
+        for action in [ContainerAction.stop, .start, .restart] {
+            await model.perform(action, container: selected)
+            let updated = await model.loadProjectContainers(project, connectionID: session)
+            XCTAssertEqual(updated?.map(\.id), [alpha.id, beta.id])
+            XCTAssertEqual(updated?.first?.state, action == .stop ? "exited" : "running")
+            XCTAssertEqual(updated?.last, beta)
+            XCTAssertEqual(model.containers.first { $0.id == container.id }, container)
+            XCTAssertEqual(model.projects?.first?.status, action == .stop ? "partial" : "running")
+        }
+
+        let actions = await client.containerActions
+        XCTAssertEqual(actions.map(\.action), [.stop, .start, .restart])
+        XCTAssertEqual(actions.map(\.container.id), [alpha.id, alpha.id, alpha.id])
+        XCTAssertEqual(actions.map(\.container.state), ["running", "exited", "running"])
+        let projectActions = await client.projectActions
+        XCTAssertTrue(projectActions.isEmpty)
+    }
+
+    func testAmbiguousSynologyContainerNameNeverSendsAnAction() async {
+        let duplicate = ManagedContainer(id: "different-id", name: container.name, image: container.image, state: "running")
+        let client = FakeConnectionClient(containerRows: [container, duplicate])
+        let model = model(client)
+        await model.connect()
+        await model.perform(.stop, container: container)
+        let actions = await client.containerActions
+        XCTAssertTrue(actions.isEmpty)
+    }
+
     func testLoginFailureClearsCredentialsAndSession() async {
         let client = FakeConnectionClient(failure: .login)
         let model = model(client)
@@ -545,9 +591,9 @@ private actor FakeConnectionClient: ConnectionClient {
     enum Failure: Error { case login, list, write, projects, logs, configuration }
     private var failure: Failure?
     private var loginCount = 0
-    private var actionCount = 0
     private var logoutCount = 0
     private var projectCount = 0
+    private(set) var containerActions: [(action: ContainerAction, container: ManagedContainer)] = []
     private(set) var configurationRequests: [ManagedContainer] = []
     private(set) var logRequests: [(id: String, name: String, offset: Int, limit: Int)] = []
     private(set) var followedIDs: [String] = []
@@ -581,13 +627,19 @@ private actor FakeConnectionClient: ConnectionClient {
         return containerRows
     }
     func perform(_ action: ContainerAction, on container: ManagedContainer) async throws {
-        actionCount += 1
+        containerActions.append((action, container))
         if failure == .write { throw Failure.write }
         if let actionStarted {
             await withCheckedContinuation { gate in
                 actionGate = gate
                 actionStarted.yield(())
             }
+        }
+        if let index = containerRows.firstIndex(where: { $0.id == container.id }) {
+            let row = containerRows[index]
+            containerRows[index] = ManagedContainer(id: row.id, name: row.name, image: row.image,
+                                                    state: action == .stop ? "exited" : "running",
+                                                    startedAt: row.startedAt)
         }
     }
     func releaseAction() { actionGate?.resume(); actionGate = nil }
@@ -596,7 +648,8 @@ private actor FakeConnectionClient: ConnectionClient {
         projectCount += 1
         if failure == .projects { throw Failure.projects }
         if !projectMemberIDs.isEmpty {
-            let status = projectActions.last == .stop ? "stopped" : "running"
+            let running = containerRows.count { projectMemberIDs.contains($0.id) && $0.state == "running" }
+            let status = running == 0 ? "stopped" : running == projectMemberIDs.count ? "running" : "partial"
             return [ProjectSummary(name: "example", status: status, containerCount: projectMemberIDs.count,
                                    identity: .synology("project-id"))]
         }
@@ -630,7 +683,7 @@ private actor FakeConnectionClient: ConnectionClient {
         return ContainerLogResult(logs: Array(logs.dropFirst(offset).prefix(limit)), total: logs.count)
     }
     func counts() -> (logins: Int, actions: Int, logouts: Int, projects: Int, logs: Int) {
-        (loginCount, actionCount, logoutCount, projectCount, logRequests.count)
+        (loginCount, containerActions.count, logoutCount, projectCount, logRequests.count)
     }
     func liveLogs(containerID: String) -> AsyncThrowingStream<FnOSLiveLogEvent, Error> {
         followedIDs.append(containerID)
