@@ -1,0 +1,387 @@
+import Foundation
+import SwiftUI
+import UniformTypeIdentifiers
+
+struct ProjectListView: View {
+    @Bindable var model: ConnectionModel
+    let editCompose: () -> Void
+    @State private var lastReadFailed = false
+
+    private var showsReadFailure: Bool {
+        lastReadFailed || model.message?.hasPrefix("读取项目列表失败：") == true
+    }
+
+    var body: some View {
+        List {
+            Button(action: editCompose) {
+                Label("编辑 Compose 草稿", systemImage: "doc.text")
+            }
+            .accessibilityIdentifier("editComposeDraft")
+
+            if !model.connected {
+                Section {
+                    ContentUnavailableView(
+                        showsReadFailure ? "项目读取失败" : "尚未连接 NAS",
+                        systemImage: showsReadFailure ? "exclamationmark.triangle" : "externaldrive.badge.wifi",
+                        description: Text(showsReadFailure ? "连接已结束，请重新登录后重试。" : "连接 NAS 后，可以读取 Compose 项目。")
+                    )
+                }
+            } else {
+                Section {
+                    HStack(spacing: 12) {
+                        IconBadge(symbol: "square.stack.3d.up.fill")
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Compose 项目").font(.headline)
+                            Text("\(model.activeVendor?.rawValue ?? "NAS") · 只读查看")
+                                .font(.subheadline).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        if let projects = model.projects {
+                            Text(projects.count, format: .number)
+                                .font(.system(.title2, design: .rounded, weight: .semibold)).monospacedDigit()
+                                .foregroundStyle(.secondary)
+                                .contentTransition(.numericText(value: Double(projects.count)))
+                                .accessibilityLabel("\(projects.count) 个项目")
+                        }
+                    }
+                    .padding(.vertical, 4)
+                    Button {
+                        Task {
+                            await model.loadProjects()
+                            lastReadFailed = !model.connected
+                        }
+                    } label: {
+                        Label(model.projects == nil ? "读取项目列表" : "刷新项目列表", systemImage: "arrow.clockwise")
+                    }
+                    .disabled(model.busy)
+                    .accessibilityIdentifier("loadProjects")
+                } footer: {
+                    Text("手动读取 NAS 返回的项目名称、状态和容器数量。")
+                }
+
+                if let projects = model.projects {
+                    if projects.isEmpty {
+                        Section {
+                            ContentUnavailableView("暂无项目", systemImage: "square.stack.3d.up", description: Text("NAS 已返回空项目列表。"))
+                        }
+                    } else {
+                        Section("项目列表") {
+                            // The protocol does not guarantee a unique or stable project name.
+                            ForEach(Array(projects.enumerated()), id: \.offset) { _, project in
+                                NavigationLink {
+                                    ProjectDetailView(model: model, project: project)
+                                } label: {
+                                    VStack(alignment: .leading, spacing: 6) {
+                                        Text(project.name).font(.headline)
+                                        HStack(alignment: .firstTextBaseline) {
+                                            Text(project.status.isEmpty ? "状态未提供" : project.status)
+                                            Spacer(minLength: 12)
+                                            Text(project.containerCount.map { "\($0) 个容器" } ?? "容器数量未知")
+                                        }
+                                        .font(.subheadline).foregroundStyle(.secondary)
+                                    }
+                                    .padding(.vertical, 4)
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    Section {
+                        ContentUnavailableView("尚未读取项目", systemImage: "square.stack.3d.up", description: Text("点按“读取项目列表”获取当前 NAS 的项目。"))
+                    }
+                }
+            }
+
+            OperationStatusView(model: model)
+        }
+        .animation(.snappy, value: model.projects)
+        .animation(.snappy, value: model.busy)
+        .navigationTitle("项目")
+        .onChange(of: model.connected) { _, connected in
+            if connected { lastReadFailed = false }
+        }
+    }
+}
+
+struct ComposeDraftView: View {
+    @Binding var draft: String
+    @Environment(\.dismiss) private var dismiss
+    @State private var confirmsImport = false
+    @State private var showsImporter = false
+    @State private var showsExporter = false
+    @State private var isReadingFile = false
+    @State private var fileError: String?
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextEditor(text: $draft)
+                        .font(.system(.body, design: .monospaced))
+                        .keyboardType(.asciiCapable)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .frame(minHeight: 260)
+                        .accessibilityLabel("Compose YAML")
+                        .accessibilityIdentifier("composeYAML")
+                } header: {
+                    Text("输入或粘贴 YAML")
+                } footer: {
+                    Text("草稿在本次打开 App 期间保留。需要留存时，请保存到「文件」。部署请在 NAS 的项目管理中完成。")
+                }
+
+                Section {
+                    Button {
+                        if draft.isEmpty { showsImporter = true }
+                        else { confirmsImport = true }
+                    } label: {
+                        if isReadingFile { ProgressView("正在读取 YAML…") }
+                        else { Label("从文件导入", systemImage: "folder") }
+                    }
+                    Button {
+                        showsExporter = true
+                    } label: {
+                        Label("保存到文件", systemImage: "square.and.arrow.down")
+                    }
+                    .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+            .disabled(isReadingFile)
+            .navigationTitle("Compose 草稿")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }.disabled(isReadingFile)
+                }
+            }
+            .confirmationDialog("导入后将替换当前草稿", isPresented: $confirmsImport, titleVisibility: .visible) {
+                Button("选择 YAML 文件") { showsImporter = true }
+                Button("取消", role: .cancel) {}
+            }
+            .fileImporter(isPresented: $showsImporter, allowedContentTypes: [.yaml], onCompletion: importDraft)
+            .fileExporter(isPresented: $showsExporter, document: ComposeYAML(text: draft),
+                          contentType: .yaml, defaultFilename: "docker-compose") { result in
+                if case .failure = result { fileError = "未能保存 YAML。请检查所选位置后重试。" }
+            }
+            .alert("无法处理文件", isPresented: Binding(
+                get: { fileError != nil }, set: { if !$0 { fileError = nil } }
+            )) {
+                Button("好", role: .cancel) {}
+            } message: {
+                Text(fileError ?? "")
+            }
+        }
+        .interactiveDismissDisabled(isReadingFile)
+    }
+
+    private func importDraft(_ result: Result<URL, any Error>) {
+        guard case .success(let url) = result else {
+            fileError = "未能读取文件。请选择本机或已下载的 YAML 文件后重试。"
+            return
+        }
+        isReadingFile = true
+        Task {
+            defer { isReadingFile = false }
+            do {
+                draft = try await Task.detached { try ComposeYAML.read(from: url) }.value
+            } catch let error as ComposeYAML.ReadError {
+                fileError = error.localizedDescription
+            } catch {
+                fileError = "未能读取文件。请选择本机或已下载的 YAML 文件后重试。"
+            }
+        }
+    }
+}
+
+struct ComposeYAML: FileDocument {
+    static let readableContentTypes: [UTType] = [.yaml]
+    static let maximumBytes = 1_024 * 1_024
+    let text: String
+
+    init(text: String) { self.text = text }
+
+    init(configuration: ReadConfiguration) throws {
+        guard let data = configuration.file.regularFileContents else { throw ReadError.fileType }
+        text = try Self.decode(data)
+    }
+
+    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
+        FileWrapper(regularFileWithContents: Data(text.utf8))
+    }
+
+    static func read(from url: URL) throws -> String {
+        guard ["yaml", "yml"].contains(url.pathExtension.lowercased()) else { throw ReadError.fileType }
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        var coordinationError: NSError?
+        var result: Result<String, any Error>?
+        NSFileCoordinator(filePresenter: nil).coordinate(readingItemAt: url, options: [], error: &coordinationError) { url in
+            result = Result {
+                guard try url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else {
+                    throw ReadError.fileType
+                }
+                let file = try FileHandle(forReadingFrom: url)
+                defer { try? file.close() }
+                var data = Data()
+                while data.count <= maximumBytes,
+                      let chunk = try file.read(upToCount: min(64 * 1_024, maximumBytes + 1 - data.count)),
+                      !chunk.isEmpty {
+                    data.append(chunk)
+                }
+                return try decode(data)
+            }
+        }
+        if let coordinationError { throw coordinationError }
+        guard let result else { throw CocoaError(.fileReadUnknown) }
+        return try result.get()
+    }
+
+    private static func decode(_ data: Data) throws -> String {
+        guard data.count <= maximumBytes else { throw ReadError.tooLarge }
+        guard let text = String(data: data, encoding: .utf8) else { throw ReadError.encoding }
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw ReadError.empty }
+        return text
+    }
+
+    enum ReadError: LocalizedError, Equatable {
+        case fileType, tooLarge, encoding, empty
+
+        var errorDescription: String? {
+            switch self {
+            case .fileType: "请选择 .yaml 或 .yml 文件。"
+            case .tooLarge: "YAML 文件不能超过 1 MB。"
+            case .encoding: "请将 YAML 文件保存为 UTF-8 编码后再导入。"
+            case .empty: "所选 YAML 文件没有内容。"
+            }
+        }
+    }
+}
+
+private struct ProjectDetailView: View {
+    @Bindable var model: ConnectionModel
+    let project: ProjectSummary
+
+    var body: some View {
+        Form {
+            if model.connected, model.projects?.contains(project) == true {
+                Section("项目信息") {
+                    LabeledContent("名称") {
+                        Text(project.name).multilineTextAlignment(.trailing).textSelection(.enabled)
+                    }
+                    LabeledContent("状态", value: project.status.isEmpty ? "未提供" : project.status)
+                    LabeledContent("容器数量", value: project.containerCount.map(String.init) ?? "未知")
+                    LabeledContent("平台", value: model.activeVendor?.rawValue ?? "NAS")
+                }
+                Section {
+                    Text("此处展示最近一次读取的项目摘要。项目状态保留 NAS 返回的原值。")
+                    Text("当前仅支持查看，尚不支持部署、编辑或删除项目。")
+                }
+                .font(.footnote).foregroundStyle(.secondary)
+            } else {
+                ContentUnavailableView("项目数据已失效", systemImage: "square.stack.3d.up", description: Text("请返回项目列表，连接 NAS 后重新读取。"))
+            }
+        }
+        .navigationTitle("项目详情")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+struct AppSettingsView: View {
+    @Bindable var model: ConnectionModel
+    @State private var confirmForget = false
+    @State private var confirmDisconnect = false
+
+    private var version: String {
+        let info = Bundle.main.infoDictionary
+        let release = info?["CFBundleShortVersionString"] as? String ?? "未知"
+        guard let build = info?["CFBundleVersion"] as? String else { return release }
+        return "\(release) (\(build))"
+    }
+
+    var body: some View {
+        Form {
+            Section("当前连接") {
+                LabeledContent("状态") {
+                    Label(model.connected ? "已连接" : "未连接", systemImage: "circle.fill")
+                        .labelStyle(.titleAndIcon).imageScale(.small)
+                        .foregroundStyle(model.connected ? .green : .secondary)
+                }
+                if model.connected {
+                    LabeledContent("平台", value: model.activeVendor?.rawValue ?? "NAS")
+                    if let address = model.activeAddress {
+                        LabeledContent("地址") {
+                            Text(address).font(.subheadline).multilineTextAlignment(.trailing).textSelection(.enabled)
+                        }
+                    }
+                    Button("退出当前连接", role: .destructive) { confirmDisconnect = true }
+                        .disabled(model.busy)
+                        .accessibilityIdentifier("disconnectNAS")
+                } else {
+                    Text("在连接页面登录 NAS 后开始管理。")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+            }
+
+            Section {
+                Toggle("记住账号密码", isOn: Binding(
+                    get: { model.rememberCredentials },
+                    set: { model.setRememberCredentials($0) }
+                ))
+                .disabled(model.busy)
+                .accessibilityIdentifier("rememberCredentials")
+                LabeledContent("本机登录记录", value: model.hasSavedCredentials ? "已保存" : "未保存")
+                Button("忘记账号密码", role: .destructive) { confirmForget = true }
+                    .disabled(model.busy)
+                    .accessibilityIdentifier("forgetCredentials")
+            } header: {
+                Text("登录与隐私")
+            } footer: {
+                Text("开启后，下次成功连接会将最近一台 NAS 的账号密码保存在本机钥匙串，不会通过 iCloud 同步。验证码不会保存，下次打开也不会自动连接。关闭此开关会删除已保存的记录。")
+            }
+
+            Section("功能支持") {
+                supportRow("NAS 直连", detail: "群晖与飞牛，可填写完整地址连接。", symbol: "externaldrive.badge.wifi")
+                supportRow("Compose 项目", detail: "查看 NAS 项目摘要，编辑、导入和保存本机 YAML 草稿。", symbol: "square.stack.3d.up")
+                supportRow("容器日志", detail: "群晖支持历史翻页和输出流筛选。飞牛提供实时订阅和手动快照。两者均可搜索已加载的正文。", symbol: "text.alignleft")
+                supportRow("远程连接", detail: "在 App 内使用群晖 QuickConnect ID 或飞牛 FN ID 连接。", symbol: "network")
+            }
+
+            Section("关于") {
+                LabeledContent("应用", value: "QCDocker")
+                LabeledContent("版本", value: version)
+            }
+
+            OperationStatusView(model: model)
+        }
+        .animation(.snappy, value: model.connected)
+        .navigationTitle("设置")
+        .confirmationDialog("忘记账号密码？", isPresented: $confirmForget, titleVisibility: .visible) {
+            Button("忘记账号密码", role: .destructive) { model.forgetCredentials() }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text(model.connected
+                 ? "删除本机钥匙串记录并清空登录输入。当前 NAS 连接仍然保留。"
+                 : "删除本机钥匙串记录并清空登录输入。下次连接需要重新填写。")
+        }
+        .confirmationDialog("退出当前连接？", isPresented: $confirmDisconnect, titleVisibility: .visible) {
+            Button("退出连接", role: .destructive) { Task { await model.disconnect() } }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text(model.hasSavedCredentials
+                 ? "关闭当前 NAS 会话并清除页面数据。已保存在本机钥匙串的账号密码会保留。"
+                 : "关闭当前 NAS 会话并清除页面数据与内存中的登录凭据。")
+        }
+    }
+
+    private func supportRow(_ title: String, detail: String, symbol: String) -> some View {
+        HStack(alignment: .top, spacing: 12) {
+            IconBadge(symbol: symbol)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title)
+                Text(detail).font(.footnote).foregroundStyle(.secondary)
+            }
+            .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.vertical, 3)
+    }
+}

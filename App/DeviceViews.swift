@@ -1,0 +1,444 @@
+import SwiftUI
+import QCCore
+
+struct DeviceHomeView: View {
+    @Bindable var model: ConnectionModel
+    let editCompose: () -> Void
+    @Environment(\.dynamicTypeSize) private var textSize
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var showingLogin = false
+    @State private var wide = false // unfolded iPhone Duo inner screen, or landscape
+    @State private var drift = false
+
+    private let cardColumns = [GridItem(.adaptive(minimum: 280), spacing: 12)]
+
+    private var runningCount: Int {
+        model.containers.filter { $0.state.lowercased() == "running" }.count
+    }
+
+    private var stoppedCount: Int {
+        model.containers.filter { ["stopped", "exited"].contains($0.state.lowercased()) }.count
+    }
+
+    private var attentionContainers: [ManagedContainer] {
+        model.containers.filter { ContainerStatusFilter.attention.includes($0.state) }
+    }
+
+    var body: some View {
+        // Side by side when unfolded; the layout swap animates with the fold.
+        let top = wide ? AnyLayout(HStackLayout(alignment: .top, spacing: 16))
+                       : AnyLayout(VStackLayout(alignment: .leading, spacing: 20))
+        ScrollView {
+            VStack(alignment: .leading, spacing: 24) {
+                top {
+                    hero.appear(0)
+                    Group {
+                        if model.connected { connectedDevice } else { connectPrompt }
+                    }
+                    .appear(1)
+                }
+                .fixedSize(horizontal: false, vertical: true)
+                OperationStatusView(model: model)
+                if model.connected {
+                    containerSummary.appear(2)
+                    if !attentionContainers.isEmpty { attentionSection.appear(3) }
+                    destinations.appear(3)
+                    if !model.containers.isEmpty { containerShortcuts.appear(4) }
+                }
+            }
+            .padding(20)
+            .animation(.snappy, value: model.busy)
+            .animation(.snappy, value: model.containers)
+        }
+        .onGeometryChange(for: Bool.self) { $0.size.width >= 600 } action: { isWide in
+            withAnimation(.smooth) { wide = isWide }
+        }
+        .background(Color(.systemGroupedBackground))
+        .navigationTitle("设备")
+        .toolbar {
+            if model.connected {
+                ToolbarItem(placement: .topBarTrailing) {
+                    RefreshButton(title: "刷新设备") { await model.refresh() }
+                }
+            }
+        }
+        .disabled(model.busy)
+        .refreshable {
+            if model.connected { await model.refresh() }
+        }
+        .sheet(isPresented: $showingLogin) {
+            NASLoginView(model: model)
+        }
+    }
+
+    private var hero: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            HStack {
+                Label("QCDOCKER", systemImage: "shippingbox.fill")
+                    .font(.caption.weight(.bold))
+                    .tracking(2)
+                Spacer()
+                Image(systemName: "server.rack")
+                    .font(.system(size: 32, weight: .light))
+                    .symbolEffect(.pulse, isActive: model.busy)
+                    .accessibilityHidden(true)
+            }
+            Text(model.connected ? "你的 NAS，尽在掌握。" : "连接 NAS，\n随时掌握容器。")
+                .font(.title2.bold())
+                .fixedSize(horizontal: false, vertical: true)
+            Text(model.connected ? "查看当前状态，管理正在运行的服务。" : "为群晖与飞牛打造的原生容器管理工具。")
+                .font(.subheadline)
+                .foregroundStyle(.white.opacity(0.85))
+        }
+        .foregroundStyle(.white)
+        .padding(24)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background {
+            ZStack {
+                LinearGradient(colors: [Color(red: 0.05, green: 0.24, blue: 0.29), Color(red: 0.08, green: 0.42, blue: 0.43)],
+                               startPoint: .topLeading, endPoint: .bottomTrailing)
+                Circle().fill(Color.mint.opacity(0.45)).frame(width: 220).blur(radius: 60)
+                    .offset(x: drift ? 130 : -30, y: drift ? -50 : 70)
+                Circle().fill(Color.cyan.opacity(0.3)).frame(width: 170).blur(radius: 50)
+                    .offset(x: drift ? -110 : 90, y: drift ? 60 : -40)
+            }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
+        .onAppear {
+            guard !reduceMotion else { return }
+            withAnimation(.easeInOut(duration: 7).repeatForever(autoreverses: true)) { drift = true }
+        }
+    }
+
+    private var connectPrompt: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            if model.hasSavedCredentials { savedLogin }
+            Button {
+                showingLogin = true
+            } label: {
+                Label(model.address.isEmpty && model.fnID.isEmpty && model.quickConnectID.isEmpty ? "添加 NAS" : "连接 NAS",
+                      systemImage: "plus.circle.fill")
+                    .font(.headline)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 7)
+            }
+            .buttonStyle(.borderedProminent)
+            .buttonBorderShape(.roundedRectangle(radius: 16))
+            .tint(.teal)
+            Text("可用 IP 或域名连接 NAS，也可填写群晖 QuickConnect ID 或飞牛 FN ID。")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private var connectedDevice: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 12) {
+                IconBadge(symbol: "externaldrive.connected.to.line.below.fill")
+                Text(model.activeVendor?.rawValue ?? "NAS")
+                    .font(.title3.bold())
+                Spacer()
+                Label("已连接", systemImage: "checkmark.circle.fill")
+                    .font(.caption.weight(.medium)).foregroundStyle(.green)
+                    .padding(.horizontal, 8).padding(.vertical, 3)
+                    .background(Color.green.opacity(0.12), in: Capsule())
+            }
+            Text(model.activeAddress ?? "")
+                .font(.subheadline).foregroundStyle(.secondary)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+            if let updated = model.containersUpdatedAt {
+                Label("容器状态读取于 \(updated.formatted(date: .omitted, time: .shortened))", systemImage: "clock")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .card()
+    }
+
+    private var attentionSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label("需要关注 · \(attentionContainers.count)", systemImage: "exclamationmark.triangle.fill")
+                .font(.headline).foregroundStyle(.orange)
+                .symbolEffect(.bounce, value: attentionContainers.count)
+            LazyVGrid(columns: cardColumns, spacing: 10) {
+                ForEach(attentionContainers.prefix(3), content: containerLink)
+            }
+            if attentionContainers.count > 3 {
+                Text("另有 \(attentionContainers.count - 3) 个异常状态，请到容器页查看。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private var containerShortcuts: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("容器速览").font(.headline)
+            LazyVGrid(columns: cardColumns, spacing: 10) {
+                ForEach(model.containers.prefix(wide ? 4 : 3), content: containerLink)
+            }
+        }
+    }
+
+    private func containerLink(_ container: ManagedContainer) -> some View {
+        NavigationLink {
+            ContainerDetailView(model: model, containerID: container.id)
+        } label: {
+            HStack(spacing: 12) {
+                IconBadge(symbol: "shippingbox.fill", color: container.stateColor)
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(container.name).font(.subheadline.weight(.semibold)).lineLimit(1)
+                    ContainerStateLabel(state: container.state)
+                }
+                Spacer()
+                Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.tertiary)
+            }
+            .card(radius: 16, padding: 14)
+        }
+        .buttonStyle(PressableStyle())
+    }
+
+    private var containerSummary: some View {
+        let columnCount = textSize.isAccessibilitySize ? 1 : (wide ? 4 : 2)
+        let columns = Array(repeating: GridItem(.flexible(), spacing: 10), count: columnCount)
+        return VStack(alignment: .leading, spacing: 12) {
+            Text("容器概览").font(.headline)
+            LazyVGrid(columns: columns, spacing: 10) {
+                countTile("总数", count: model.containers.count, symbol: "shippingbox.fill", color: .teal)
+                countTile("运行中", count: runningCount, symbol: "play.fill", color: .green)
+                countTile("已停止", count: stoppedCount, symbol: "stop.fill", color: .gray)
+                countTile("其他", count: model.containers.count - runningCount - stoppedCount,
+                          symbol: "exclamationmark.triangle.fill", color: .orange)
+            }
+        }
+    }
+
+    private func countTile(_ label: String, count: Int, symbol: String, color: Color) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text(label).font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                Image(systemName: symbol).font(.caption).foregroundStyle(color)
+                    .accessibilityHidden(true)
+            }
+            Text(count, format: .number)
+                .font(.system(.title, design: .rounded, weight: .bold)).monospacedDigit()
+                .contentTransition(.numericText(value: Double(count)))
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .card(radius: 16, padding: 16)
+        .animation(.snappy, value: count)
+        .accessibilityElement(children: .combine)
+    }
+
+    private var destinations: some View {
+        LazyVGrid(columns: cardColumns, spacing: 12) {
+            NavigationLink {
+                ContainerListView(model: model)
+            } label: {
+                destinationLabel("容器", subtitle: "状态、详情与服务操作", icon: "shippingbox.fill")
+            }
+            NavigationLink {
+                ProjectListView(model: model, editCompose: editCompose)
+            } label: {
+                destinationLabel("Compose 项目", subtitle: "查看项目与容器数量", icon: "square.stack.3d.up.fill")
+            }
+        }
+        .buttonStyle(PressableStyle())
+    }
+
+    private func destinationLabel(_ title: String, subtitle: String, icon: String) -> some View {
+        HStack(spacing: 14) {
+            IconBadge(symbol: icon)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title).font(.headline)
+                Text(subtitle).font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer()
+            Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.tertiary)
+        }
+        .card(padding: 18)
+    }
+
+    private var savedLogin: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Label("已保存登录", systemImage: "key.fill").font(.headline)
+            Text("使用本机钥匙串中的最近一次登录。连接前可以检查设备地址与账号。")
+                .font(.subheadline).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Button("使用已保存的登录") {
+                model.restoreSavedCredentials()
+                showingLogin = true
+            }
+            .buttonStyle(.bordered).tint(.teal)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .card()
+    }
+}
+
+struct NASLoginView: View {
+    @Bindable var model: ConnectionModel
+    @Environment(\.dismiss) private var dismiss
+    @FocusState private var focusedField: Field?
+
+    private enum Field: Hashable { case address, fnID, quickConnectID, username, password, otp }
+
+    private var destination: String {
+        switch model.connectionMode {
+        case .direct: model.address
+        case .fnConnect: model.fnID
+        case .quickConnect: model.quickConnectID
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("设备类型") {
+                    Picker("NAS 平台", selection: $model.vendor) {
+                        ForEach(NASVendor.allCases, id: \.self) { vendor in
+                            Text(vendor.rawValue).tag(vendor)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                }
+
+                Section("连接方式") {
+                    Picker("连接方式", selection: $model.connectionMode) {
+                        Text("IP / 域名").tag(NASConnectionMode.direct)
+                        if model.vendor == .fnos {
+                            Text("FN Connect").tag(NASConnectionMode.fnConnect)
+                        } else {
+                            Text("QuickConnect").tag(NASConnectionMode.quickConnect)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .accessibilityIdentifier("nasConnectionMode")
+                }
+
+                switch model.connectionMode {
+                case .direct: directAddress
+                case .fnConnect: fnConnectID
+                case .quickConnect: quickConnectID
+                }
+                accountLogin
+            }
+            .disabled(model.busy)
+            .navigationTitle("连接 NAS")
+            .navigationBarTitleDisplayMode(.inline)
+            .animation(.snappy, value: model.connectionMode)
+            .animation(.snappy, value: model.allowHTTP)
+            .animation(.snappy, value: model.busy)
+            .onChange(of: model.connectionMode) { _, _ in focusedField = nil }
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }.disabled(model.busy)
+                }
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("完成") { focusedField = nil }
+                }
+            }
+        }
+        .interactiveDismissDisabled(model.busy)
+    }
+
+    private var directAddress: some View {
+        Section {
+            TextField(model.vendor == .synology ? "https://nas.example.com:5001" : "https://nas.example.com:5667",
+                      text: $model.address)
+                .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
+                .focused($focusedField, equals: .address)
+                .accessibilityLabel("NAS 地址")
+        } header: {
+            Text("设备地址")
+        } footer: {
+            Text("填写带 http:// 或 https:// 的 NAS 管理地址，支持 IP 或 DDNS 域名。")
+        }
+    }
+
+    private var fnConnectID: some View {
+        Section {
+            TextField("FN ID", text: $model.fnID)
+                .keyboardType(.asciiCapable).textInputAutocapitalization(.never).autocorrectionDisabled()
+                .focused($focusedField, equals: .fnID)
+                .accessibilityLabel("飞牛 FN ID")
+                .accessibilityIdentifier("nasFNID")
+        } header: {
+            Text("飞牛 FN ID")
+        } footer: {
+            Text("填写在飞牛 NAS 上启用 FN Connect 时设置的 ID。下方填写该 NAS 的登录账号。")
+        }
+    }
+
+    private var quickConnectID: some View {
+        Section {
+            TextField("QuickConnect ID", text: $model.quickConnectID)
+                .keyboardType(.asciiCapable).textInputAutocapitalization(.never).autocorrectionDisabled()
+                .focused($focusedField, equals: .quickConnectID)
+                .accessibilityLabel("群晖 QuickConnect ID")
+                .accessibilityIdentifier("nasQuickConnectID")
+        } header: {
+            Text("群晖 QuickConnect ID")
+        } footer: {
+            Text("请先在群晖的 QuickConnect 设置中允许访问 DSM。App 会查找可用的 HTTPS 连接。")
+        }
+    }
+
+    @ViewBuilder
+    private var accountLogin: some View {
+        Section("账号") {
+            TextField("用户名", text: $model.username)
+                .textContentType(.username).keyboardType(.asciiCapable)
+                .textInputAutocapitalization(.never).autocorrectionDisabled()
+                .focused($focusedField, equals: .username)
+                .accessibilityIdentifier("nasUsername")
+            SecureField("密码", text: $model.password)
+                .textContentType(.password).keyboardType(.asciiCapable)
+                .textInputAutocapitalization(.never).autocorrectionDisabled()
+                .focused($focusedField, equals: .password)
+            TextField("两步验证码（如需要）", text: $model.otp)
+                .textContentType(.oneTimeCode).keyboardType(.numberPad)
+                .focused($focusedField, equals: .otp)
+        }
+
+        Section {
+            Toggle("记住账号密码", isOn: Binding(
+                get: { model.rememberCredentials },
+                set: { model.setRememberCredentials($0) }
+            ))
+            if model.connectionMode == .direct {
+                Toggle("允许 HTTP 连接", isOn: $model.allowHTTP)
+                if model.allowHTTP {
+                    Label("HTTP 不加密连接，仅用于你确认可信的测试网络。", systemImage: "exclamationmark.shield")
+                        .font(.caption).foregroundStyle(.orange)
+                }
+            }
+        } footer: {
+            Text("登录信息只保存在本机钥匙串，不通过 iCloud 同步。不保存验证码，也不会自动连接。")
+        }
+
+        Section {
+            Button {
+                focusedField = nil
+                Task {
+                    await model.connect()
+                    if model.connected { dismiss() }
+                }
+            } label: {
+                HStack {
+                    Spacer()
+                    if model.busy { ProgressView().padding(.trailing, 6) }
+                    Text(model.busy ? "正在连接…" : "连接 NAS").font(.headline)
+                        .contentTransition(.opacity)
+                    Spacer()
+                }
+            }
+            .disabled(destination.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                      || model.username.isEmpty || model.password.isEmpty)
+            Button("忘记已保存的登录", role: .destructive) { model.forgetCredentials() }
+        }
+        OperationStatusView(model: model)
+    }
+}
