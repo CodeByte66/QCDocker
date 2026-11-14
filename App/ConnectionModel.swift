@@ -155,6 +155,8 @@ final class ConnectionModel {
     private(set) var activeVendor: NASVendor?
     private(set) var activeAddress: String?
     private(set) var containersUpdatedAt: Date?
+    /// Hide the last result once the user has read it.
+    func dismissMessage() { message = nil }
     var isImagePullPending: Bool { imagePullTask?.state.isTerminal == false }
     var isPollingImagePull: Bool { imagePullPolling != nil && imagePullTask?.state.canPoll == true }
     private var client: (any ConnectionClient)?

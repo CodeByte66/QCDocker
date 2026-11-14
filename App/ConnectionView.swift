@@ -81,14 +81,15 @@ struct PressableStyle: ButtonStyle {
 struct IconBadge: View {
     let symbol: String
     var color = Color.teal
+    @ScaledMetric(relativeTo: .body) private var size: CGFloat = 38
 
     var body: some View {
         Image(systemName: symbol)
             .font(.body.weight(.semibold))
             .foregroundStyle(color)
             .contentTransition(.symbolEffect(.replace))
-            .frame(width: 38, height: 38)
-            .background(color.opacity(0.14), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+            .frame(width: size, height: size)
+            .background(color.opacity(0.14), in: RoundedRectangle(cornerRadius: size * 0.29, style: .continuous))
             .accessibilityHidden(true)
     }
 }
@@ -158,7 +159,18 @@ struct OperationStatusView: View {
             VStack(alignment: .leading, spacing: 10) {
                 if model.busy { ProgressView("正在请求 NAS…") }
                 if let message = model.message {
-                    Label("操作结果", systemImage: "info.circle").font(.caption.weight(.medium))
+                    HStack {
+                        Label("操作结果", systemImage: "info.circle").font(.caption.weight(.medium))
+                        Spacer()
+                        if !model.busy {
+                            Button("关闭", systemImage: "xmark.circle.fill") {
+                                withAnimation(.snappy) { model.dismissMessage() }
+                            }
+                            .labelStyle(.iconOnly).font(.body)
+                            .foregroundStyle(.tertiary)
+                            .buttonStyle(.borderless)
+                        }
+                    }
                     Text(message)
                         .font(.footnote)
                         .textSelection(.enabled)

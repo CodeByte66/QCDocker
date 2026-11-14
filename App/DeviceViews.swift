@@ -9,7 +9,9 @@ struct DeviceHomeView: View {
     @Environment(\.verticalSizeClass) private var heightClass
     @State private var showingLogin = false
     @State private var showingHistory = false
-    @State private var wide = false // Duo inner screen, or any landscape with room for two columns
+    @State private var roomForTwo = false // Duo inner screen, or any landscape with room for two columns
+    /// Large accessibility text needs the full width for each card.
+    private var wide: Bool { roomForTwo && !textSize.isAccessibilitySize }
     @State private var drift = false
 
     private let cardColumns = [GridItem(.adaptive(minimum: 280), spacing: 12)]
@@ -53,7 +55,7 @@ struct DeviceHomeView: View {
             .animation(.snappy, value: model.containers)
         }
         .onGeometryChange(for: Bool.self) { $0.size.width >= 520 } action: { isWide in
-            withAnimation(.smooth) { wide = isWide }
+            withAnimation(.smooth) { roomForTwo = isWide }
         }
         .background(Color(.systemGroupedBackground))
         .navigationTitle("设备")
@@ -149,18 +151,33 @@ struct DeviceHomeView: View {
         .animation(.snappy, value: model.hasSavedCredentials)
     }
 
+    private var vendorTitle: some View {
+        HStack(spacing: 12) {
+            IconBadge(symbol: "externaldrive.connected.to.line.below.fill")
+            Text(model.activeVendor?.rawValue ?? "NAS").font(.title3.bold())
+        }
+    }
+
+    private var connectedPill: some View {
+        Label("已连接", systemImage: "checkmark.circle.fill")
+            .font(.caption.weight(.medium)).foregroundStyle(.green)
+            .fixedSize()
+            .padding(.horizontal, 8).padding(.vertical, 3)
+            .background(Color.green.opacity(0.12), in: Capsule())
+    }
+
     private var connectedDevice: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 12) {
-                IconBadge(symbol: "externaldrive.connected.to.line.below.fill")
-                Text(model.activeVendor?.rawValue ?? "NAS")
-                    .font(.title3.bold())
-                Spacer(minLength: 8)
-                Label("已连接", systemImage: "checkmark.circle.fill")
-                    .font(.caption.weight(.medium)).foregroundStyle(.green)
-                    .fixedSize()
-                    .padding(.horizontal, 8).padding(.vertical, 3)
-                    .background(Color.green.opacity(0.12), in: Capsule())
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 12) {
+                    vendorTitle
+                    Spacer(minLength: 8)
+                    connectedPill
+                }
+                VStack(alignment: .leading, spacing: 8) {
+                    vendorTitle
+                    connectedPill
+                }
             }
             Text(model.activeAddress ?? "")
                 .font(.subheadline).foregroundStyle(.secondary)

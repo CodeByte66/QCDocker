@@ -94,13 +94,8 @@ struct ContainerDetailView: View {
                     ContainerSummaryRow(container: container)
                 }
                 Section("容器信息") {
-                    HStack {
-                        Text("状态")
-                        Spacer()
-                        ContainerStateLabel(state: container.state)
-                    }
-                    detailField("镜像", value: container.image)
-                    detailField("容器 ID", value: container.id)
+                    // State and image are in the summary row above.
+                    detailField("容器 ID", value: container.id, monospaced: true)
                     if let startedAt = container.startedAt, !startedAt.isEmpty {
                         detailField("最近启动时间", value: startedAt)
                     }
@@ -201,10 +196,10 @@ struct ContainerDetailView: View {
         }
     }
 
-    private func detailField(_ title: String, value: String) -> some View {
+    private func detailField(_ title: String, value: String, monospaced: Bool = false) -> some View {
         VStack(alignment: .leading, spacing: 5) {
             Text(title).font(.caption).foregroundStyle(.secondary)
-            Text(value).font(.subheadline).textSelection(.enabled)
+            Text(value).font(monospaced ? .footnote.monospaced() : .subheadline).textSelection(.enabled)
         }
         .padding(.vertical, 2)
     }
