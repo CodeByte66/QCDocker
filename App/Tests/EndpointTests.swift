@@ -28,6 +28,68 @@ final class ComposeDraftTests: XCTestCase {
             XCTAssertThrowsError(try ComposeYAML.read(from: file))
         }
     }
+
+    @MainActor
+    func testDraftLibraryPersistsUpdatesAndDeletesByID() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let library = ComposeDraftLibrary(directory: folder)
+        let yaml = "# 媒体服务\r\nservices:\r\n  web:\r\n    image: nginx:alpine\r\n"
+
+        XCTAssertEqual(try library.load(), [])
+        let first = try library.save(name: " 媒体 Stack \n", yaml: yaml)
+        XCTAssertEqual(first.name, "媒体 Stack")
+        XCTAssertEqual(first.yaml, yaml)
+
+        let reopened = ComposeDraftLibrary(directory: folder)
+        let restored = try reopened.load()
+        XCTAssertEqual(restored, [first])
+        XCTAssertEqual(Data(try XCTUnwrap(restored.first).yaml.utf8), Data(yaml.utf8))
+        XCTAssertThrowsError(try reopened.save(name: "媒体 STACK", yaml: "services: {}\n"))
+        XCTAssertEqual(try reopened.load(), [first])
+
+        let secondYAML = "services: {}\n"
+        let updated = try reopened.save(name: first.name, yaml: secondYAML, replacing: first.id)
+        XCTAssertEqual(updated.id, first.id)
+        XCTAssertEqual(updated.yaml, secondYAML)
+        XCTAssertEqual(try library.load(), [updated])
+
+        try reopened.remove(id: first.id)
+        XCTAssertThrowsError(try reopened.save(name: first.name, yaml: yaml, replacing: first.id))
+        XCTAssertEqual(try ComposeDraftLibrary(directory: folder).load(), [])
+    }
+
+    @MainActor
+    func testInvalidDraftLeavesSavedContentIntact() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let library = ComposeDraftLibrary(directory: folder)
+        let valid = try library.save(name: "保留项目", yaml: "services: {}\n")
+        let oversized = String(repeating: "界", count: ComposeYAML.maximumBytes / 3 + 1)
+
+        for yaml in [" \n", oversized] {
+            XCTAssertThrowsError(try library.save(name: valid.name, yaml: yaml, replacing: valid.id))
+        }
+        XCTAssertEqual(try library.load(), [valid])
+    }
+
+    @MainActor
+    func testCorruptDraftLibraryCannotBeOverwrittenBySave() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let library = ComposeDraftLibrary(directory: folder)
+        let existing = try library.save(name: "原有项目", yaml: "services: {}\n")
+        let contents = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+        XCTAssertEqual(contents.count, 1)
+        let file = try XCTUnwrap(contents.first)
+        let corrupt = Data([0xff, 0x00, 0xef])
+        try corrupt.write(to: file)
+
+        XCTAssertThrowsError(try library.load())
+        XCTAssertThrowsError(try library.save(name: "新项目", yaml: "services: {}\n"))
+        XCTAssertThrowsError(try library.remove(id: existing.id))
+        XCTAssertEqual(try Data(contentsOf: file), corrupt)
+    }
 }
 
 final class EndpointTests: XCTestCase {

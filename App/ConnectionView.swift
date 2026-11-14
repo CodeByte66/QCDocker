@@ -5,6 +5,7 @@ struct ConnectionView: View {
     @State private var model = ConnectionModel()
     @State private var selection = AppTab.devices
     @State private var composeDraft = ""
+    @State private var savedComposeDraftID: UUID?
     @State private var showsComposeDraft = false
     @State private var roomForColumns = false
     @Environment(\.horizontalSizeClass) private var widthClass
@@ -29,7 +30,7 @@ struct ConnectionView: View {
                 .tag(AppTab.settings)
         }
         .sheet(isPresented: $showsComposeDraft) {
-            ComposeDraftView(model: model, draft: $composeDraft)
+            ComposeDraftView(model: model, draft: $composeDraft, savedDraftID: $savedComposeDraftID)
         }
         .onChange(of: model.connected) { _, connected in
             if !connected { selection = .devices }

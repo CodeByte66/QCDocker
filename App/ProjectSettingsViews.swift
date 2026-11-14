@@ -153,6 +153,7 @@ private struct ProjectSummaryRow: View {
 struct ComposeDraftView: View {
     let model: ConnectionModel
     @Binding var draft: String
+    @Binding var savedDraftID: UUID?
     @Environment(\.dismiss) private var dismiss
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     @State private var confirmsImport = false
@@ -166,6 +167,19 @@ struct ComposeDraftView: View {
     @State private var isDeploying = false
     @State private var showsDeploymentStatus = false
     @State private var lastDeploySucceeded = false
+    @State private var savedDrafts: [ComposeDraftLibrary.Entry] = []
+    @State private var draftName = ""
+    @State private var showsSaveDraft = false
+    @State private var draftNotice: String?
+    private let library = ComposeDraftLibrary()
+
+    private var selectedDraft: ComposeDraftLibrary.Entry? {
+        savedDrafts.first { $0.id == savedDraftID }
+    }
+
+    private var hasYAML: Bool {
+        !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
 
     private struct DeploymentConfirmation {
         let deployment: ComposeDeployment
@@ -189,7 +203,44 @@ struct ComposeDraftView: View {
                 } header: {
                     Text("输入或粘贴 YAML")
                 } footer: {
-                    Text("草稿在本次打开 App 期间保留。需要留存时，请保存到「文件」。")
+                    Text("要在下次打开 App 时继续编辑，请保存到本机草稿库。")
+                }
+
+                Section("本机草稿") {
+                    NavigationLink {
+                        ComposeDraftLibraryView(library: library, entries: $savedDrafts, currentYAML: draft) { entry in
+                            draft = entry.yaml
+                            savedDraftID = entry.id
+                            projectName = ""
+                            parentDirectory = ""
+                            draftNotice = nil
+                        }
+                    } label: {
+                        Label("打开草稿库", systemImage: "folder")
+                    }
+                    .accessibilityIdentifier("openComposeDraftLibrary")
+                    if let selectedDraft {
+                        Button {
+                            saveDraft(name: selectedDraft.name, replacing: selectedDraft.id)
+                        } label: {
+                            Label("更新「\(selectedDraft.name)」", systemImage: "arrow.trianglehead.clockwise")
+                        }
+                        .disabled(!hasYAML || draft == selectedDraft.yaml)
+                        .accessibilityIdentifier("updateLocalComposeDraft")
+                    }
+                    Button {
+                        draftName = ""
+                        showsSaveDraft = true
+                    } label: {
+                        Label(selectedDraft == nil ? "保存到草稿库" : "另存为新草稿", systemImage: "plus.circle")
+                    }
+                    .disabled(!hasYAML)
+                    .accessibilityIdentifier("saveLocalComposeDraft")
+                    if let draftNotice {
+                        Text(draftNotice)
+                            .font(.footnote).foregroundStyle(.secondary)
+                            .accessibilityIdentifier("composeDraftNotice")
+                    }
                 }
 
                 Section {
@@ -205,7 +256,7 @@ struct ComposeDraftView: View {
                     } label: {
                         Label("保存到文件", systemImage: "square.and.arrow.down")
                     }
-                    .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(!hasYAML)
                 } header: {
                     Text("文件")
                 }
@@ -260,6 +311,8 @@ struct ComposeDraftView: View {
             }
             .navigationTitle("Compose 草稿")
             .navigationBarTitleDisplayMode(.inline)
+            .onAppear(perform: reloadDrafts)
+            .onChange(of: draft) { _, _ in draftNotice = nil }
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button { dismiss() } label: { Label("完成", systemImage: "checkmark") }.disabled(isReadingFile || isDeploying)
@@ -281,6 +334,12 @@ struct ComposeDraftView: View {
             } message: {
                 Text(fileError ?? "")
             }
+            .alert("保存 Compose 草稿", isPresented: $showsSaveDraft) {
+                TextField("草稿名称", text: $draftName)
+                    .accessibilityIdentifier("localComposeDraftName")
+                Button("保存") { saveDraft(name: draftName) }
+                Button("取消", role: .cancel) {}
+            }
             .confirmationDialog("创建并启动项目？", isPresented: Binding(
                 get: { confirmation != nil }, set: { if !$0 { confirmation = nil } }
             ), titleVisibility: .visible, presenting: confirmation) { request in
@@ -291,6 +350,23 @@ struct ComposeDraftView: View {
             }
         }
         .interactiveDismissDisabled(isReadingFile || isDeploying)
+    }
+
+    private func reloadDrafts() {
+        do { savedDrafts = try library.load() }
+        catch { fileError = error.localizedDescription }
+    }
+
+    private func saveDraft(name: String, replacing id: UUID? = nil) {
+        do {
+            let entry = try library.save(name: name, yaml: draft, replacing: id)
+            savedDrafts.removeAll { $0.id == entry.id }
+            savedDrafts.insert(entry, at: 0)
+            savedDraftID = entry.id
+            draftNotice = "已保存「\(entry.name)」。"
+        } catch {
+            fileError = error.localizedDescription
+        }
     }
 
     private func prepareDeployment() {
@@ -325,12 +401,87 @@ struct ComposeDraftView: View {
             defer { isReadingFile = false }
             do {
                 draft = try await Task.detached { try ComposeYAML.read(from: url) }.value
+                savedDraftID = nil
+                draftNotice = nil
             } catch let error as ComposeYAML.ReadError {
                 fileError = error.localizedDescription
             } catch {
                 fileError = "未能读取文件。请选择本机或已下载的 YAML 文件后重试。"
             }
         }
+    }
+}
+
+private struct ComposeDraftLibraryView: View {
+    let library: ComposeDraftLibrary
+    @Binding var entries: [ComposeDraftLibrary.Entry]
+    let currentYAML: String
+    let open: (ComposeDraftLibrary.Entry) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var entryToOpen: ComposeDraftLibrary.Entry?
+    @State private var entryToDelete: ComposeDraftLibrary.Entry?
+    @State private var fileError: String?
+
+    var body: some View {
+        List {
+            if entries.isEmpty {
+                ContentUnavailableView("暂无本机草稿", systemImage: "doc.text",
+                                       description: Text("在 Compose 编辑器中保存草稿后，就能在这里打开。"))
+            }
+            ForEach(entries) { entry in
+                Button {
+                    if currentYAML.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || currentYAML == entry.yaml {
+                        openEntry(entry)
+                    } else {
+                        entryToOpen = entry
+                    }
+                } label: {
+                    Label(entry.name, systemImage: "doc.text")
+                }
+                .accessibilityIdentifier("savedComposeDraft-\(entry.id)")
+                .swipeActions(allowsFullSwipe: false) {
+                    Button("删除", systemImage: "trash", role: .destructive) { entryToDelete = entry }
+                }
+                .accessibilityAction(named: Text("删除草稿")) { entryToDelete = entry }
+            }
+        }
+        .navigationTitle("本机草稿库")
+        .navigationBarTitleDisplayMode(.inline)
+        .alert("替换当前编辑内容？", isPresented: Binding(
+            get: { entryToOpen != nil }, set: { if !$0 { entryToOpen = nil } }
+        ), presenting: entryToOpen) { entry in
+            Button("打开草稿") { openEntry(entry) }
+            Button("取消", role: .cancel) {}
+        } message: { entry in
+            Text("打开「\(entry.name)」后，当前编辑器中的 YAML 将被替换。")
+        }
+        .alert("删除本机草稿？", isPresented: Binding(
+            get: { entryToDelete != nil }, set: { if !$0 { entryToDelete = nil } }
+        ), presenting: entryToDelete) { entry in
+            Button("删除草稿", role: .destructive) {
+                do {
+                    try library.remove(id: entry.id)
+                    entries.removeAll { $0.id == entry.id }
+                } catch {
+                    fileError = error.localizedDescription
+                }
+            }
+            Button("取消", role: .cancel) {}
+        } message: { entry in
+            Text("「\(entry.name)」将从本机草稿库移除。")
+        }
+        .alert("无法删除草稿", isPresented: Binding(
+            get: { fileError != nil }, set: { if !$0 { fileError = nil } }
+        )) {
+            Button("好", role: .cancel) {}
+        } message: {
+            Text(fileError ?? "")
+        }
+    }
+
+    private func openEntry(_ entry: ComposeDraftLibrary.Entry) {
+        open(entry)
+        dismiss()
     }
 }
 
