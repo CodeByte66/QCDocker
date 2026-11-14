@@ -11,6 +11,8 @@ public enum FnOSError: Error, LocalizedError, Equatable {
     case containerResponseMismatch(String)
     case imageResponseMismatch(String), invalidImageRequest, imageAlreadyPresent, imagePullAlreadyExists
     case invalidLogContainerID, logAuthenticationUnavailable, logHTTPStatus(Int), logUnexpectedHTML, invalidLogResponse, logRequestFailed, logOpenTimeout
+    case composeUploadUnavailable, composeDestinationExists, composeUploadRejected, composeDeploymentUnconfirmed
+    case composeStageFailed(String, Int?)
     public var errorDescription: String? {
         switch self {
         case .invalidCredentials: "用户名和密码不能为空。"
@@ -30,6 +32,12 @@ public enum FnOSError: Error, LocalizedError, Equatable {
         case .invalidLogResponse: "飞牛日志接口没有返回文本日志。"
         case .logRequestFailed: "无法读取飞牛容器日志，请检查连接后重试。"
         case .logOpenTimeout: "飞牛实时日志连接超时，请检查网络后重试。"
+        case .composeUploadUnavailable: "当前飞牛会话无法上传 Compose 文件。"
+        case .composeDestinationExists: "NAS 上已存在同名项目或文件，请更换项目名。"
+        case .composeUploadRejected: "飞牛未确认 Compose 文件上传完成。"
+        case .composeDeploymentUnconfirmed: "飞牛尚未确认本次项目的容器全部运行。请在 NAS 上核对，避免重复部署。"
+        case .composeStageFailed(let stage, let code):
+            "飞牛 Compose 部署在\(stage)阶段未完成\(code.map { "（错误码：\($0)）" } ?? "")。目录或项目可能已创建，请先在 NAS 上核对。"
         case .invalidOTP: "验证码必须是 6 位数字。"
         case .otpRequired: "请输入飞牛两步验证码后重新登录。"
         case .otpSetupRequired: "请先在飞牛管理界面完成两步验证绑定。"
@@ -42,7 +50,7 @@ public enum FnOSError: Error, LocalizedError, Equatable {
     }
 }
 
-enum FnOSListStream: Sendable { case containers, images }
+enum FnOSListStream: Sendable { case containers, images, composeAction, files }
 
 protocol FnOSTransport: Sendable {
     func exchange(_ message: String, matching requestID: String, collecting: FnOSListStream?) async throws -> Data
@@ -53,6 +61,8 @@ public actor FnOSClient {
     private let endpoint: URL
     private let allowInsecureHTTP: Bool
     private let readLogSnapshot: @Sendable (URLRequest) async throws -> FnOSContainerLogSnapshot
+    private let uploadCompose: @Sendable (URLRequest) async throws -> Void
+    private let readCompose: @Sendable (URLRequest, Int) async throws -> Data
     private var transport: (any FnOSTransport)?
     private var secret: Data?
     private var logToken: String?
@@ -63,14 +73,20 @@ public actor FnOSClient {
         self.endpoint = endpoint
         self.allowInsecureHTTP = allowInsecureHTTP
         readLogSnapshot = FnOSContainerLogSnapshot.read
+        uploadCompose = FnOSComposeUpload.send
+        readCompose = FnOSComposeUpload.read
     }
 
     init(endpoint: URL, transport: any FnOSTransport,
-         readLogSnapshot: @escaping @Sendable (URLRequest) async throws -> FnOSContainerLogSnapshot = FnOSContainerLogSnapshot.read) {
+         readLogSnapshot: @escaping @Sendable (URLRequest) async throws -> FnOSContainerLogSnapshot = FnOSContainerLogSnapshot.read,
+         uploadCompose: @escaping @Sendable (URLRequest) async throws -> Void = FnOSComposeUpload.send,
+         readCompose: @escaping @Sendable (URLRequest, Int) async throws -> Data = FnOSComposeUpload.read) {
         self.endpoint = endpoint
         self.allowInsecureHTTP = false
         self.transport = transport
         self.readLogSnapshot = readLogSnapshot
+        self.uploadCompose = uploadCompose
+        self.readCompose = readCompose
     }
 
     public func login(username: String, password: String, otp: String? = nil) async throws {
@@ -144,6 +160,82 @@ public actor FnOSClient {
         } catch {
             await reset()
             throw error
+        }
+    }
+
+    public func deployCompose(name: String, directory: String, yaml: String) async throws {
+        let deployment = try ComposeDeployment(name: name, directory: directory, yaml: yaml)
+        guard FnOSComposeUpload.isVolumePath(deployment.directory) else { throw ComposeDeployment.InputError.directory }
+        guard !busy else { throw FnOSError.busy }
+        guard let secret else { throw FnOSError.notAuthenticated }
+        guard let logToken, FnOSComposeUpload.isHeaderToken(logToken) else { throw FnOSError.composeUploadUnavailable }
+        let origin = try Self.validatedEndpoint(endpoint, allowInsecureHTTP: allowInsecureHTTP)
+        busy = true
+        defer { busy = false }
+
+        let projectPath = deployment.projectDirectory
+        let file = FnOSComposeUpload.filename
+        let fullPath = projectPath + "/" + file
+        let list = ["req": "appcgi.dockermgr.composeList"]
+        var stage = "检查项目"
+        do {
+            let before = try Self.decodeProjects(await exchange(list, signed: true))
+            guard !before.contains(where: { $0.name == deployment.name }) else { throw FnOSError.composeDestinationExists }
+            stage = "检查目录"
+            let siblings = try await exchange(["req": "file.ls", "path": deployment.directory], signed: true, collecting: .files)
+            guard let entries = siblings["rsp"] as? [[String: Any]], entries.allSatisfy({ $0["name"] is String }) else {
+                throw FnOSError.invalidResponse
+            }
+            guard !entries.contains(where: { $0["name"] as? String == deployment.name }) else {
+                throw FnOSError.composeDestinationExists
+            }
+            stage = "创建目录"
+            _ = try await exchange(["req": "file.mkdir", "path": projectPath], signed: true)
+            stage = "上传 YAML"
+            let data = Data(deployment.yaml.utf8)
+            let check = try await exchange(["req": "file.checkUpload", "path": fullPath, "size": data.count, "overwrite": 0], signed: true)
+            let uploadName = try FnOSComposeUpload.freshUploadName(check)
+            let request = try FnOSComposeUpload.request(origin: origin, folder: projectPath, uploadName: uploadName, data: data, token: logToken, secret: secret)
+            try await uploadCompose(request)
+            let fileCheck = try await exchange(["req": "appcgi.dockermgr.composeExistingFile", "folder": projectPath], signed: true)
+            try FnOSComposeUpload.confirmFile(fileCheck, path: fullPath)
+            let download = try await exchange(["req": "file.download", "files": [fullPath]], signed: true, collecting: .composeAction)
+            let verification = try FnOSComposeUpload.readRequest(origin: origin, response: download, token: logToken)
+            guard try await readCompose(verification, data.count) == data else { throw FnOSError.composeUploadRejected }
+            stage = "创建项目"
+            _ = try await exchange(["req": "appcgi.dockermgr.composeCreate", "auto_build": false,
+                                    "folder": projectPath, "file": file, "project_name": deployment.name], signed: true)
+            stage = "核对新项目"
+            _ = try FnOSComposeUpload.verifyProject(await exchange(list, signed: true), name: deployment.name, file: fullPath)
+            stage = "启动项目"
+            _ = try await exchange(["req": "appcgi.dockermgr.composeBuild", "project_name": deployment.name], signed: true, collecting: .composeAction)
+            stage = "核对运行状态"
+            for attempt in 0..<5 {
+                if attempt > 0 { try await Task.sleep(for: .seconds(1)) }
+                let project = try FnOSComposeUpload.verifyProject(await exchange(list, signed: true), name: deployment.name, file: fullPath)
+                if project.status.lowercased() == "ready", project.totalContainers > 0,
+                   project.runningContainers == project.totalContainers { return }
+                if ["failed", "error"].contains(project.status.lowercased()) { break }
+            }
+            throw FnOSError.composeDeploymentUnconfirmed
+        } catch FnOSError.composeDestinationExists where stage == "检查项目" || stage == "检查目录" {
+            throw FnOSError.composeDestinationExists
+        } catch FnOSError.rejected(17) where stage == "创建目录" {
+            throw FnOSError.composeDestinationExists
+        } catch {
+            let code: Int?
+            let failure = error as? FnOSError
+            switch failure {
+            case .rejected(let rejected): code = rejected
+            case .composeDeploymentUnconfirmed where stage == "核对运行状态":
+                throw FnOSError.composeDeploymentUnconfirmed
+            case .composeUploadRejected, .composeDeploymentUnconfirmed:
+                code = nil
+            default:
+                await reset()
+                code = nil
+            }
+            throw FnOSError.composeStageFailed(stage, code)
         }
     }
 

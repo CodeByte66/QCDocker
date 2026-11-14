@@ -69,7 +69,9 @@ public enum QuickConnect {
         ping.httpMethod = "GET"
         let (_, response) = try await send(ping, to: origin, using: relay, isPing: true)
         try checkStatus(response)
-        return SynologyClient(endpoint: origin) { request in
+        return SynologyClient(endpoint: origin, composeTransport: { request in
+            try await send(request, to: origin, using: relay, maximumBytes: SynologyClient.maximumComposeResponseBytes)
+        }) { request in
             try await send(request, to: origin, using: relay)
         }
     }
@@ -122,7 +124,7 @@ public enum QuickConnect {
     }
 
     private static func send(_ request: URLRequest, to origin: URL, using transport: Transport,
-                             isPing: Bool = false) async throws -> (Data, HTTPURLResponse) {
+                             isPing: Bool = false, maximumBytes: Int? = nil) async throws -> (Data, HTTPURLResponse) {
         guard let url = request.url, let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
               components.scheme == "https", components.host == origin.host, components.port == nil,
               components.user == nil, components.password == nil, components.fragment == nil,
@@ -133,7 +135,7 @@ public enum QuickConnect {
         request.setValue(origin.absoluteString, forHTTPHeaderField: "Origin")
         request.setValue(origin.absoluteString, forHTTPHeaderField: "Referer")
         try Task.checkCancellation()
-        let result = try await transport(request, isPing ? discoveryLimit : nil)
+        let result = try await transport(request, isPing ? discoveryLimit : maximumBytes)
         guard result.1.url == url else { throw QuickConnectError.unsafeRoute }
         return result
     }

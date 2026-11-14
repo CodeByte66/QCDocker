@@ -7,6 +7,7 @@ struct DeviceHomeView: View {
     @Environment(\.dynamicTypeSize) private var textSize
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var showingLogin = false
+    @State private var showingHistory = false
     @State private var wide = false // unfolded iPhone Duo inner screen, or landscape
     @State private var drift = false
 
@@ -57,6 +58,14 @@ struct DeviceHomeView: View {
         .navigationTitle("设备")
         .toolbar {
             if model.connected {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button { showingHistory = true } label: {
+                        Label("历史连接", systemImage: "clock.arrow.circlepath")
+                    }
+                    .accessibilityIdentifier("connectionHistory")
+                }
+            }
+            if model.connected {
                 ToolbarItem(placement: .topBarTrailing) {
                     RefreshButton(title: "刷新设备") { await model.refresh() }
                 }
@@ -68,6 +77,9 @@ struct DeviceHomeView: View {
         }
         .sheet(isPresented: $showingLogin) {
             NASLoginView(model: model)
+        }
+        .sheet(isPresented: $showingHistory) {
+            SavedConnectionsView(model: model)
         }
     }
 
@@ -263,17 +275,74 @@ struct DeviceHomeView: View {
     private var savedLogin: some View {
         VStack(alignment: .leading, spacing: 12) {
             Label("已保存登录", systemImage: "key.fill").font(.headline)
-            Text("使用本机钥匙串中的最近一次登录。连接前可以检查设备地址与账号。")
-                .font(.subheadline).foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-            Button("使用已保存的登录") {
-                model.restoreSavedCredentials()
-                showingLogin = true
-            }
+            Button("历史连接") { showingHistory = true }
             .buttonStyle(.bordered).tint(.teal)
+            .accessibilityIdentifier("connectionHistory")
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .card()
+    }
+}
+
+private struct SavedConnectionsView: View {
+    let model: ConnectionModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var showingLogin = false
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if model.savedConnections.isEmpty {
+                    ContentUnavailableView("暂无历史连接", systemImage: "clock", description: Text("登录时启用记住账号密码，即可在此切换。"))
+                }
+                ForEach(model.savedConnections) { connection in
+                    Button {
+                        let previous = model.connectionID
+                        Task {
+                            await model.switchToSavedConnection(connection.id)
+                            if model.connectionID != previous { dismiss() }
+                        }
+                    } label: {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("\(connection.vendor.rawValue) · \(connection.destination)")
+                                Text(connection.username).font(.subheadline).foregroundStyle(.secondary)
+                            }
+                            Spacer(minLength: 8)
+                            if model.activeSavedConnectionID == connection.id {
+                                Image(systemName: "checkmark.circle.fill").accessibilityLabel("当前连接")
+                            }
+                        }
+                    }
+                    .disabled(model.busy || model.activeSavedConnectionID == connection.id)
+                    .contextMenu {
+                        Button("检查登录信息或输入验证码", systemImage: "person.badge.key") {
+                            showingLogin = model.prepareSavedConnection(connection.id)
+                        }
+                        Button("移除此记录", systemImage: "trash", role: .destructive) {
+                            model.removeSavedConnection(connection.id)
+                        }
+                    }
+                }
+                Button {
+                    model.prepareNewConnection()
+                    showingLogin = true
+                } label: {
+                    Label("添加 NAS 连接", systemImage: "plus.circle")
+                }
+                .disabled(model.busy)
+                OperationStatusView(model: model)
+            }
+            .navigationTitle("历史连接")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }.disabled(model.busy)
+                }
+            }
+        }
+        .interactiveDismissDisabled(model.busy)
+        .sheet(isPresented: $showingLogin) { NASLoginView(model: model) }
     }
 }
 
@@ -405,8 +474,8 @@ struct NASLoginView: View {
 
         Section {
             Toggle("记住账号密码", isOn: Binding(
-                get: { model.rememberCredentials },
-                set: { model.setRememberCredentials($0) }
+                get: { model.rememberCredentialsForLogin },
+                set: { model.setRememberCredentialsForLogin($0) }
             ))
             if model.connectionMode == .direct {
                 Toggle("允许 HTTP 连接", isOn: $model.allowHTTP)
@@ -422,9 +491,10 @@ struct NASLoginView: View {
         Section {
             Button {
                 focusedField = nil
+                let previous = model.connectionID
                 Task {
                     await model.connect()
-                    if model.connected { dismiss() }
+                    if model.connected && model.connectionID != previous { dismiss() }
                 }
             } label: {
                 HStack {
@@ -437,7 +507,6 @@ struct NASLoginView: View {
             }
             .disabled(destination.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                       || model.username.isEmpty || model.password.isEmpty)
-            Button("忘记已保存的登录", role: .destructive) { model.forgetCredentials() }
         }
         OperationStatusView(model: model)
     }

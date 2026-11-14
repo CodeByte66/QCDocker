@@ -49,7 +49,7 @@ actor WebSocketTransport: FnOSTransport {
         busy = true
         defer { busy = false }
         let socket = socket
-        let requestTimeout = requestTimeout
+        let requestTimeout = collecting == .composeAction ? max(requestTimeout, .seconds(180)) : requestTimeout
         if heartbeat == nil {
             heartbeat = Task {
                 do {
@@ -114,8 +114,7 @@ actor WebSocketTransport: FnOSTransport {
     }
 }
 
-// Native fnOS container/image list queries emit matching frames; only `succ` completes them.
-// This collector is deliberately not used for authentication, actions, or Compose queries.
+// Only matched terminal success can complete a streamed request.
 struct ListResponseAccumulator {
     let kind: FnOSListStream
     static let maximumBytes = 8 * 1024 * 1024
@@ -133,6 +132,14 @@ struct ListResponseAccumulator {
         if result == "fail" {
             // Preserve the server's failure code and discard all previously received rows.
             _ = try FnOSClient.response(bytes, matching: requestID)
+        }
+        if kind == .composeAction {
+            if result == "succ" { return bytes }
+            if result == "doing" || (result == nil && frame["rsp"] != nil) { return nil }
+            throw FnOSError.invalidResponse
+        }
+        if kind == .files {
+            return try appendFiles(frame, requestID: requestID)
         }
         guard result == "succ" || result == "doing" || (frame["result"] == nil && frame["rsp"] != nil) else {
             throw mismatch("stream-envelope: " + (kind == .containers ? FnOSClient.containerResponseShape(frame) : "invalid result marker"))
@@ -153,5 +160,22 @@ struct ListResponseAccumulator {
 
     private func mismatch(_ message: String) -> FnOSError {
         kind == .containers ? .containerResponseMismatch("container-" + message) : .imageResponseMismatch("image-" + message)
+    }
+
+    private mutating func appendFiles(_ frame: [String: Any], requestID: String) throws -> Data? {
+        let result = frame["result"] as? String
+        let code = (frame["errno"] as? NSNumber)?.intValue
+        if let code, code != 0 { throw FnOSError.rejected(code) }
+        if let value = frame["files"] ?? frame["data"] {
+            guard let batch = value as? [[String: Any]] else { throw FnOSError.invalidResponse }
+            rows.append(contentsOf: batch)
+        }
+        if result == "succ" || (result == nil && code == 0) {
+            return try JSONSerialization.data(withJSONObject: ["reqid": requestID, "result": "succ", "rsp": rows])
+        }
+        guard result == "doing" || (result == nil && (frame["files"] != nil || frame["data"] != nil)) else {
+            throw FnOSError.invalidResponse
+        }
+        return nil
     }
 }

@@ -3,6 +3,18 @@ import Security
 @testable import QCDocker
 
 final class ComposeDraftTests: XCTestCase {
+    func testDeploymentValidatesTargetAndPreservesYAML() throws {
+        let yaml = "services:\n  worker:\n    image: busybox:latest\n"
+        let deployment = try ComposeDeployment(name: " demo-01 ", directory: "/docker/项目/", yaml: yaml)
+        XCTAssertEqual(deployment.projectDirectory, "/docker/项目/demo-01")
+        XCTAssertEqual(deployment.yaml, yaml)
+        for directory in ["/", "docker/cont", "/docker/../private", "/docker//app", "/docker/./app"] {
+            XCTAssertThrowsError(try ComposeDeployment(name: "demo", directory: directory, yaml: yaml))
+        }
+        XCTAssertThrowsError(try ComposeDeployment(name: "-demo", directory: "/docker", yaml: yaml))
+        XCTAssertThrowsError(try ComposeDeployment(name: "demo", directory: "/docker", yaml: " \n"))
+    }
+
     func testImportPreservesUTF8AndRejectsUnreadableOrOversizedYAML() throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
@@ -79,6 +91,23 @@ final class ConnectionLifecycleTests: XCTestCase {
         XCTAssertTrue(model.password.isEmpty)
         let counts = await client.counts()
         XCTAssertEqual(counts.logins, 0)
+    }
+
+    func testComposeDeployUsesConfirmedSessionAndRefreshesProjects() async throws {
+        let client = FakeConnectionClient()
+        let model = model(client)
+        await model.connect()
+        let request = try ComposeDeployment(name: "demo", directory: "/docker", yaml: "services: {}")
+        let stale = await model.deployCompose(request, connectionID: UUID())
+        XCTAssertFalse(stale)
+        let before = await client.deployments
+        XCTAssertTrue(before.isEmpty)
+        let deployed = await model.deployCompose(request, connectionID: model.connectionID)
+        XCTAssertTrue(deployed)
+        let sent = await client.deployments
+        XCTAssertEqual(sent, [request])
+        XCTAssertEqual(model.projects?.first?.name, "example")
+        XCTAssertTrue(model.message?.contains("已确认容器运行") == true)
     }
 
     func testLoginFailureClearsCredentialsAndSession() async {
@@ -462,6 +491,7 @@ private actor FakeConnectionClient: ConnectionClient {
     private(set) var configurationRequests: [ManagedContainer] = []
     private(set) var logRequests: [(id: String, name: String, offset: Int, limit: Int)] = []
     private(set) var followedIDs: [String] = []
+    private(set) var deployments: [ComposeDeployment] = []
     private let containerRows: [ManagedContainer]
     private let logEntries: [String: [ContainerLogEntry]]
     private let logSnapshot: ContainerLogResult?
@@ -503,6 +533,9 @@ private actor FakeConnectionClient: ConnectionClient {
         if failure == .projects { throw Failure.projects }
         return [ProjectSummary(name: "example", status: "unknown-state", containerCount: nil)]
     }
+    func deployCompose(name: String, directory: String, yaml: String) async throws {
+        deployments.append(try ComposeDeployment(name: name, directory: directory, yaml: yaml))
+    }
     func configuration(for container: ManagedContainer) async throws -> ManagedContainerConfiguration {
         configurationRequests.append(container)
         if failure == .configuration { throw SynologyError.apiUnavailable("SYNO.Docker.Container") }
@@ -529,22 +562,23 @@ private actor FakeConnectionClient: ConnectionClient {
 
 @MainActor
 private final class MemoryCredentialStore: CredentialStore {
-    var record: SavedCredentials?
+    var records: [SavedCredentials]
+    var record: SavedCredentials? { records.first }
     var failSave = false
     var failDelete = false
     var failLoad = false
-    init(record: SavedCredentials? = nil) { self.record = record }
-    func load() throws -> SavedCredentials? {
+    init(record: SavedCredentials? = nil) { records = record.map { [$0] } ?? [] }
+    func load() throws -> [SavedCredentials] {
         if failLoad { throw CredentialStoreError.invalidRecord }
-        return record
+        return records
     }
-    func save(_ credentials: SavedCredentials) throws {
+    func save(_ credentials: [SavedCredentials]) throws {
         if failSave { throw CredentialStoreError.status(errSecInteractionNotAllowed) }
-        record = credentials
+        records = credentials
     }
     func delete() throws {
         if failDelete { throw CredentialStoreError.status(errSecInteractionNotAllowed) }
-        record = nil
+        records = []
     }
 }
 
@@ -864,13 +898,19 @@ extension ConnectionLifecycleTests {
         let service = "net.qcdocker.tests.credentials." + UUID().uuidString
         let store = KeychainCredentialStore(service: service)
         defer { try? store.delete() }
-        XCTAssertNil(try store.load())
-        try store.save(savedLogin)
-        XCTAssertEqual(try store.load(), savedLogin)
+        XCTAssertTrue(try store.load().isEmpty)
+        let legacy: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
+                                     kSecAttrService as String: service,
+                                     kSecAttrAccount as String: "last-successful-login",
+                                     kSecAttrSynchronizable as String: false,
+                                     kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
+                                     kSecValueData as String: try JSONEncoder().encode(savedLogin)]
+        XCTAssertEqual(SecItemAdd(legacy as CFDictionary, nil), errSecSuccess)
+        XCTAssertEqual(try store.load(), [savedLogin])
         let updated = SavedCredentials(vendor: .fnos, address: "http://nas.local:5666", allowHTTP: true,
                                        username: "different", password: "different-password")
-        try store.save(updated)
-        XCTAssertEqual(try store.load(), updated)
+        try store.save([updated, savedLogin])
+        XCTAssertEqual(try store.load(), [updated, savedLogin])
         let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
                                    kSecAttrService as String: service,
                                    kSecReturnAttributes as String: true,
@@ -881,8 +921,92 @@ extension ConnectionLifecycleTests {
         XCTAssertEqual(attributes[kSecAttrAccessible as String] as? String, kSecAttrAccessibleWhenUnlockedThisDeviceOnly as String)
         XCTAssertEqual(attributes[kSecAttrSynchronizable as String] as? Bool, false)
         try store.delete()
-        XCTAssertNil(try store.load())
+        XCTAssertTrue(try store.load().isEmpty)
         try store.delete()
+    }
+
+    func testSavedConnectionsSwitchOnlyAfterLoginAndListSucceed() async throws {
+        let store = MemoryCredentialStore(record: savedLogin)
+        let second = SavedCredentials(vendor: .fnos, address: "https://other.local:5667", allowHTTP: false,
+                                      username: "other-user", password: "other-password")
+        store.records.append(second)
+        let original = FakeConnectionClient()
+        let worker = ManagedContainer(id: "other", name: "other", image: "test:1", state: "running")
+        let replacement = FakeConnectionClient(containerRows: [worker])
+        let failure = FakeConnectionClient(failure: .list)
+        var failSwitch = true
+        let model = ConnectionModel(credentialStore: store, makeClient: { vendor, _, _ in
+            vendor == .synology ? original : failSwitch ? failure : replacement
+        })
+        await model.connect()
+        await model.loadProjects()
+        let previous = model.connectionID
+        let otherID = try XCTUnwrap(model.savedConnections.first { $0.vendor == .fnos }?.id)
+
+        let failed = await model.switchToSavedConnection(otherID)
+        XCTAssertFalse(failed)
+        XCTAssertTrue(model.connected)
+        XCTAssertEqual(model.connectionID, previous)
+        XCTAssertEqual(model.containers, [container])
+        XCTAssertNotNil(model.projects)
+        XCTAssertEqual(store.records, [savedLogin, second])
+        XCTAssertTrue(model.password.isEmpty)
+        let priorCounts = await original.counts()
+        let failedCounts = await failure.counts()
+        XCTAssertEqual(priorCounts.logouts, 0)
+        XCTAssertEqual(failedCounts.logouts, 1)
+
+        failSwitch = false
+        let switched = await model.switchToSavedConnection(otherID)
+        XCTAssertTrue(switched)
+        XCTAssertNotEqual(model.connectionID, previous)
+        XCTAssertEqual(model.activeSavedConnectionID, otherID)
+        XCTAssertEqual(model.containers, [worker])
+        XCTAssertNil(model.projects)
+        XCTAssertEqual(store.records, [second, savedLogin])
+        let oldCounts = await original.counts()
+        XCTAssertEqual(oldCounts.logouts, 1)
+        model.removeSavedConnection(otherID)
+        XCTAssertNil(model.activeSavedConnectionID)
+        XCTAssertEqual(store.records, [savedLogin])
+        XCTAssertTrue(model.connected)
+    }
+
+    func testAddConnectionOptInAndCanonicalHistoryIdentity() async throws {
+        let store = MemoryCredentialStore(record: savedLogin)
+        let model = ConnectionModel(credentialStore: store, makeClient: { _, _, _ in FakeConnectionClient() })
+        await model.connect()
+        model.prepareNewConnection()
+        XCTAssertTrue(model.connected)
+        XCTAssertTrue(model.password.isEmpty)
+        XCTAssertFalse(model.rememberCredentialsForLogin)
+        XCTAssertTrue(model.hasSavedCredentials)
+        model.address = "https://NAS.LOCAL:5001/"
+        model.username = savedLogin.username
+        model.password = "new-password"
+        model.setRememberCredentialsForLogin(true)
+        await model.connect()
+        XCTAssertEqual(model.savedConnections.count, 1)
+        XCTAssertEqual(model.savedConnections.first?.destination, savedLogin.address)
+        XCTAssertEqual(store.records.count, 1)
+        XCTAssertEqual(store.record?.password, "new-password")
+
+        model.prepareNewConnection()
+        model.address = savedLogin.address
+        model.username = "other-user"
+        model.password = "other-password"
+        await model.connect()
+        XCTAssertTrue(model.connected)
+        XCTAssertNil(model.activeSavedConnectionID)
+        XCTAssertEqual(store.records.count, 1)
+
+        model.prepareNewConnection()
+        model.address = savedLogin.address
+        model.username = "other-user"
+        model.password = "other-password"
+        model.setRememberCredentialsForLogin(true)
+        await model.connect()
+        XCTAssertEqual(model.savedConnections.map(\.username), ["other-user", savedLogin.username])
     }
 }
 

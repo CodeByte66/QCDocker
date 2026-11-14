@@ -1,6 +1,7 @@
 import Foundation
 import SwiftUI
 import UniformTypeIdentifiers
+import QCCore
 
 struct ProjectListView: View {
     @Bindable var model: ConnectionModel
@@ -32,7 +33,7 @@ struct ProjectListView: View {
                         IconBadge(symbol: "square.stack.3d.up.fill")
                         VStack(alignment: .leading, spacing: 4) {
                             Text("Compose 项目").font(.headline)
-                            Text("\(model.activeVendor?.rawValue ?? "NAS") · 只读查看")
+                            Text(model.activeVendor?.rawValue ?? "NAS")
                                 .font(.subheadline).foregroundStyle(.secondary)
                         }
                         Spacer()
@@ -104,6 +105,7 @@ struct ProjectListView: View {
 }
 
 struct ComposeDraftView: View {
+    let model: ConnectionModel
     @Binding var draft: String
     @Environment(\.dismiss) private var dismiss
     @State private var confirmsImport = false
@@ -111,6 +113,17 @@ struct ComposeDraftView: View {
     @State private var showsExporter = false
     @State private var isReadingFile = false
     @State private var fileError: String?
+    @State private var projectName = ""
+    @State private var parentDirectory = ""
+    @State private var confirmation: DeploymentConfirmation?
+    @State private var isDeploying = false
+    @State private var showsDeploymentStatus = false
+
+    private struct DeploymentConfirmation {
+        let deployment: ComposeDeployment
+        let connectionID: UUID
+        let destination: String
+    }
 
     var body: some View {
         NavigationStack {
@@ -127,7 +140,7 @@ struct ComposeDraftView: View {
                 } header: {
                     Text("输入或粘贴 YAML")
                 } footer: {
-                    Text("草稿在本次打开 App 期间保留。需要留存时，请保存到「文件」。部署请在 NAS 的项目管理中完成。")
+                    Text("草稿在本次打开 App 期间保留。需要留存时，请保存到「文件」。")
                 }
 
                 Section {
@@ -145,13 +158,42 @@ struct ComposeDraftView: View {
                     }
                     .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
+
+                Section {
+                    if model.connected {
+                        TextField("项目名称", text: $projectName)
+                            .keyboardType(.asciiCapable)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .accessibilityIdentifier("composeProjectName")
+                        TextField("NAS 父目录", text: $parentDirectory)
+                            .keyboardType(.URL)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .accessibilityIdentifier("composeParentDirectory")
+                        Button(action: prepareDeployment) {
+                            if isDeploying { ProgressView("正在部署…") }
+                            else { Label("创建并启动项目", systemImage: "play.fill") }
+                        }
+                        .disabled(model.busy || projectName.isEmpty || parentDirectory.isEmpty || draft.isEmpty)
+                        .accessibilityIdentifier("deployCompose")
+                    } else {
+                        Text("连接 NAS 后可以创建并启动项目。")
+                            .foregroundStyle(.secondary)
+                    }
+                    if showsDeploymentStatus { OperationStatusView(model: model) }
+                } header: {
+                    Text("部署到 NAS")
+                } footer: {
+                    Text("在所填父目录下创建同名项目目录。使用可独立部署的 YAML，所引用的文件、目录和其他资源需已在 NAS 上准备好。")
+                }
             }
-            .disabled(isReadingFile)
+            .disabled(isReadingFile || isDeploying)
             .navigationTitle("Compose 草稿")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("完成") { dismiss() }.disabled(isReadingFile)
+                    Button("完成") { dismiss() }.disabled(isReadingFile || isDeploying)
                 }
             }
             .confirmationDialog("导入后将替换当前草稿", isPresented: $confirmsImport, titleVisibility: .visible) {
@@ -163,15 +205,45 @@ struct ComposeDraftView: View {
                           contentType: .yaml, defaultFilename: "docker-compose") { result in
                 if case .failure = result { fileError = "未能保存 YAML。请检查所选位置后重试。" }
             }
-            .alert("无法处理文件", isPresented: Binding(
+            .alert("无法继续", isPresented: Binding(
                 get: { fileError != nil }, set: { if !$0 { fileError = nil } }
             )) {
                 Button("好", role: .cancel) {}
             } message: {
                 Text(fileError ?? "")
             }
+            .confirmationDialog("创建并启动项目？", isPresented: Binding(
+                get: { confirmation != nil }, set: { if !$0 { confirmation = nil } }
+            ), titleVisibility: .visible, presenting: confirmation) { request in
+                Button("创建并启动") { startDeployment(request) }
+                Button("取消", role: .cancel) {}
+            } message: { request in
+                Text("在 \(request.destination) 的 \(request.deployment.projectDirectory) 创建项目 \(request.deployment.name)。NAS 将按草稿配置创建并运行服务。")
+            }
         }
-        .interactiveDismissDisabled(isReadingFile)
+        .interactiveDismissDisabled(isReadingFile || isDeploying)
+    }
+
+    private func prepareDeployment() {
+        guard let destination = model.activeAddress, model.connected else { return }
+        do {
+            let deployment = try ComposeDeployment(name: projectName, directory: parentDirectory, yaml: draft)
+            confirmation = DeploymentConfirmation(deployment: deployment, connectionID: model.connectionID,
+                                                  destination: destination)
+        } catch {
+            fileError = error.localizedDescription
+        }
+    }
+
+    private func startDeployment(_ request: DeploymentConfirmation) {
+        guard !isDeploying else { return }
+        confirmation = nil
+        isDeploying = true
+        showsDeploymentStatus = true
+        Task {
+            defer { isDeploying = false }
+            _ = await model.deployCompose(request.deployment, connectionID: request.connectionID)
+        }
     }
 
     private func importDraft(_ result: Result<URL, any Error>) {
@@ -195,7 +267,7 @@ struct ComposeDraftView: View {
 
 struct ComposeYAML: FileDocument {
     static let readableContentTypes: [UTType] = [.yaml]
-    static let maximumBytes = 1_024 * 1_024
+    static let maximumBytes = ComposeDeployment.maximumYAMLBytes
     let text: String
 
     init(text: String) { self.text = text }
@@ -325,23 +397,26 @@ struct AppSettingsView: View {
             Section {
                 Toggle("记住账号密码", isOn: Binding(
                     get: { model.rememberCredentials },
-                    set: { model.setRememberCredentials($0) }
+                    set: { enabled in
+                        if !enabled && model.hasSavedCredentials { confirmForget = true }
+                        else { model.setRememberCredentials(enabled) }
+                    }
                 ))
                 .disabled(model.busy)
                 .accessibilityIdentifier("rememberCredentials")
-                LabeledContent("本机登录记录", value: model.hasSavedCredentials ? "已保存" : "未保存")
-                Button("忘记账号密码", role: .destructive) { confirmForget = true }
-                    .disabled(model.busy)
+                LabeledContent("本机登录记录", value: "\(model.savedConnections.count) 条")
+                Button("清除全部历史连接", role: .destructive) { confirmForget = true }
+                    .disabled(model.busy || !model.hasSavedCredentials)
                     .accessibilityIdentifier("forgetCredentials")
             } header: {
                 Text("登录与隐私")
             } footer: {
-                Text("开启后，下次成功连接会将最近一台 NAS 的账号密码保存在本机钥匙串，不会通过 iCloud 同步。验证码不会保存，下次打开也不会自动连接。关闭此开关会删除已保存的记录。")
+                Text("登录时选择记住账号密码，成功连接后会保存在本机钥匙串。不保存验证码，不会自动连接或通过 iCloud 同步。关闭此开关会清除全部历史连接。")
             }
 
             Section("功能支持") {
                 supportRow("NAS 直连", detail: "群晖与飞牛，可填写完整地址连接。", symbol: "externaldrive.badge.wifi")
-                supportRow("Compose 项目", detail: "查看 NAS 项目摘要，编辑、导入和保存本机 YAML 草稿。", symbol: "square.stack.3d.up")
+                supportRow("Compose 项目", detail: "编辑或导入 YAML，在已连接的 NAS 上创建并启动项目。", symbol: "square.stack.3d.up")
                 supportRow("容器日志", detail: "群晖支持历史翻页和输出流筛选。飞牛提供实时订阅和手动快照。两者均可搜索已加载的正文。", symbol: "text.alignleft")
                 supportRow("远程连接", detail: "在 App 内使用群晖 QuickConnect ID 或飞牛 FN ID 连接。", symbol: "network")
             }
@@ -355,8 +430,8 @@ struct AppSettingsView: View {
         }
         .animation(.snappy, value: model.connected)
         .navigationTitle("设置")
-        .confirmationDialog("忘记账号密码？", isPresented: $confirmForget, titleVisibility: .visible) {
-            Button("忘记账号密码", role: .destructive) { model.forgetCredentials() }
+        .confirmationDialog("清除全部历史连接？", isPresented: $confirmForget, titleVisibility: .visible) {
+            Button("清除全部", role: .destructive) { model.forgetCredentials() }
             Button("取消", role: .cancel) {}
         } message: {
             Text(model.connected

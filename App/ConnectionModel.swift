@@ -8,15 +8,22 @@ import FnOSKit
 enum NASVendor: String, CaseIterable, Sendable, Codable { case synology = "群晖", fnos = "飞牛" }
 enum NASConnectionMode: Hashable { case direct, fnConnect, quickConnect }
 
-protocol ConnectionClient: Sendable {
+protocol ConnectionClient: AnyObject, Sendable {
     func login(username: String, password: String, otp: String?) async throws
     func containers() async throws -> [ManagedContainer]
     func perform(_ action: ContainerAction, on container: ManagedContainer) async throws
     func logout() async throws
     func projectSummaries() async throws -> [ProjectSummary]
+    func deployCompose(name: String, directory: String, yaml: String) async throws
     func configuration(for container: ManagedContainer) async throws -> ManagedContainerConfiguration
     func logs(for container: ManagedContainer, offset: Int, limit: Int) async throws -> ContainerLogResult
     func liveLogs(containerID: String) async throws -> AsyncThrowingStream<FnOSLiveLogEvent, Error>
+}
+
+extension ConnectionClient {
+    func deployCompose(name: String, directory: String, yaml: String) async throws {
+        throw ConnectionError.composeUnavailable
+    }
 }
 
 struct ContainerLogResult: Sendable {
@@ -131,7 +138,12 @@ final class ConnectionModel {
     var otp = ""
     var allowHTTP = false
     private(set) var rememberCredentials = false
-    private(set) var hasSavedCredentials = false
+    private(set) var savedConnections: [SavedConnection] = []
+    var hasSavedCredentials: Bool { !savedConnections.isEmpty }
+    var rememberCredentialsForLogin: Bool { loginRememberOverride ?? rememberCredentials }
+    var activeSavedConnectionID: SavedConnection.ID? {
+        savedConnections.first { $0.id == activeConnectionIdentity }?.id
+    }
     private(set) var connected = false
     private(set) var connectionID = UUID()
     private(set) var busy = false
@@ -146,6 +158,10 @@ final class ConnectionModel {
     var isImagePullPending: Bool { imagePullTask?.state.isTerminal == false }
     var isPollingImagePull: Bool { imagePullPolling != nil && imagePullTask?.state.canPoll == true }
     private var client: (any ConnectionClient)?
+    private var activeConnectionIdentity: SavedConnection.ID?
+    private var preparedSavedConnectionID: SavedConnection.ID?
+    private var loginRememberOverride: Bool?
+    private var preparingReplacement = false
     private var fnosPullRequest: FnOSImagePullRequest?
     private var imagePullPolling: Task<Void, Never>?
     private let credentialStore: any CredentialStore
@@ -170,9 +186,11 @@ final class ConnectionModel {
     }
 
     func connect() async {
-        guard !busy, !connected else { return }
+        guard !busy, !connected || preparingReplacement else { return }
         busy = true
         message = nil
+        let shouldRemember = rememberCredentialsForLogin
+        var pendingClient: (any ConnectionClient)?
         var stage = "地址校验"
         defer { busy = false; password = ""; otp = "" }
         do {
@@ -217,31 +235,44 @@ final class ConnectionModel {
                                                address: selectedQuickConnectID == nil ? url.absoluteString : "",
                                                allowHTTP: permitsHTTP, username: selectedUsername, password: selectedPassword,
                                                fnID: selectedFNID, quickConnectID: selectedQuickConnectID)
-            client = candidate
+            pendingClient = candidate
             stage = "登录"
+            let savedConnection = try loginRecord.connection(requirePassword: false)
             try await candidate.login(username: selectedUsername, password: selectedPassword,
                                       otp: selectedOTP.isEmpty ? nil : selectedOTP)
             stage = "读取容器列表"
             let fetched = try await candidate.containers()
+            try Task.checkCancellation()
+            let previous = removeConnection()
+            client = candidate
+            activeConnectionIdentity = savedConnection.id
             containers = fetched
             containersUpdatedAt = Date()
             activeVendor = selectedVendor
             activeAddress = url.absoluteString
             connectionID = UUID()
             connected = true
+            preparingReplacement = false
+            loginRememberOverride = nil
+            preparedSavedConnectionID = nil
             message = "已从 NAS 读取容器列表。"
-            if rememberCredentials {
+            if shouldRemember {
+                rememberCredentials = true
                 do {
-                    try credentialStore.save(loginRecord)
-                    hasSavedCredentials = true
+                    guard !selectedPassword.isEmpty else { throw CredentialStoreError.invalidRecord }
+                    let remaining = try savedRecords().filter { $0.connection.id != savedConnection.id }
+                    try credentialStore.save([loginRecord] + remaining.map(\.credentials))
+                    savedConnections = [savedConnection] + remaining.map(\.connection)
                     message = "已读取容器列表，并将账号密码保存在本机钥匙串。"
                 } catch {
                     message = "NAS 已连接，但本次账号密码未能保存：\(error.localizedDescription)；已有保存记录未更新。"
                 }
             }
+            if let previous, previous !== candidate { try? await previous.logout() }
         } catch {
-            await clearConnection()
-            message = "连接未完成（\(stage)）：\(error.localizedDescription)\n本次连接已关闭，敏感输入已清除。请处理上述问题后重新连接。"
+            if let pendingClient, pendingClient !== client { try? await pendingClient.logout() }
+            let detail = connected ? "当前连接继续使用，敏感输入已清除。" : "本次连接已关闭，敏感输入已清除。请处理上述问题后重新连接。"
+            message = "连接未完成（\(stage)）：\(error.localizedDescription)\n\(detail)"
         }
     }
 
@@ -280,11 +311,44 @@ final class ConnectionModel {
         defer { busy = false }
         do {
             projects = try await client.projectSummaries()
-            message = "已读取项目列表，仅供查看。"
+            message = "已读取项目列表。"
         } catch {
             await clearConnection()
             message = "读取项目列表失败：\(error.localizedDescription)\n请重新登录后重试。"
         }
+    }
+
+    func deployCompose(_ deployment: ComposeDeployment, connectionID: UUID) async -> Bool {
+        guard !busy, connected, self.connectionID == connectionID, let client else {
+            message = "当前连接已变更或正在处理其他请求，请检查部署目标后重试。"
+            return false
+        }
+        busy = true
+        message = nil
+        defer { busy = false }
+        do {
+            try await client.deployCompose(name: deployment.name, directory: deployment.directory, yaml: deployment.yaml)
+        } catch {
+            projects = nil
+            switch error {
+            case FnOSError.notAuthenticated, FnOSError.composeStageFailed,
+                 SynologyError.notAuthenticated, SynologyError.sessionRejected:
+                await clearConnection()
+            default: break
+            }
+            message = "部署未确认完成。\(error.localizedDescription)\n请核对 NAS 上的项目、容器和本次项目目录后再处理。"
+            return false
+        }
+        do {
+            projects = try await client.projectSummaries()
+            containers = try await client.containers()
+            containersUpdatedAt = Date()
+            message = "项目 \(deployment.name) 已创建，NAS 已确认容器运行。"
+        } catch {
+            projects = nil
+            message = "NAS 已确认项目容器运行。列表刷新失败，请重新连接后核对。"
+        }
+        return true
     }
 
     func loadImages() async {
@@ -530,6 +594,9 @@ final class ConnectionModel {
     func disconnect() async {
         guard !busy else { return }
         busy = true
+        preparingReplacement = false
+        loginRememberOverride = nil
+        preparedSavedConnectionID = nil
         defer {
             busy = false
             username = ""
@@ -548,11 +615,14 @@ final class ConnectionModel {
         guard !busy else { return }
         if enabled {
             rememberCredentials = true
+            loginRememberOverride = nil
         } else {
             do {
                 try credentialStore.delete()
-                hasSavedCredentials = false
+                savedConnections = []
                 rememberCredentials = false
+                loginRememberOverride = nil
+                preparedSavedConnectionID = nil
                 password = ""
                 otp = ""
                 message = "已关闭记住登录并删除钥匙串记录。"
@@ -562,51 +632,122 @@ final class ConnectionModel {
         }
     }
 
+    func setRememberCredentialsForLogin(_ enabled: Bool) {
+        guard !busy else { return }
+        loginRememberOverride = enabled
+    }
+
+    func prepareNewConnection() {
+        guard !busy else { return }
+        preparingReplacement = connected
+        clearLoginInputs()
+        connectionMode = .direct
+        loginRememberOverride = false
+    }
+
+    @discardableResult
+    func prepareSavedConnection(_ id: SavedConnection.ID) -> Bool {
+        guard !busy else { return false }
+        do {
+            let records = try savedRecords()
+            savedConnections = records.map(\.connection)
+            guard let selected = records.first(where: { $0.connection.id == id }) else {
+                message = "此历史连接已移除。"
+                return false
+            }
+            preparingReplacement = connected
+            fillLogin(using: selected.credentials, connection: selected.connection)
+            return true
+        } catch {
+            reportCredentialLoadFailure(error)
+            return false
+        }
+    }
+
+    @discardableResult
+    func switchToSavedConnection(_ id: SavedConnection.ID) async -> Bool {
+        guard !busy else { return false }
+        if activeSavedConnectionID == id { return true }
+        let previous = connectionID
+        guard prepareSavedConnection(id) else { return false }
+        await connect()
+        return connected && connectionID != previous
+    }
+
+    func removeSavedConnection(_ id: SavedConnection.ID) {
+        guard !busy else { return }
+        do {
+            let remaining = try savedRecords().filter { $0.connection.id != id }
+            if remaining.isEmpty { try credentialStore.delete() }
+            else { try credentialStore.save(remaining.map(\.credentials)) }
+            savedConnections = remaining.map(\.connection)
+            if remaining.isEmpty { rememberCredentials = false }
+            if preparedSavedConnectionID == id {
+                clearLoginInputs()
+                loginRememberOverride = false
+            }
+            message = "已移除所选历史连接。"
+        } catch {
+            message = "无法移除历史连接：\(error.localizedDescription)"
+        }
+    }
+
     func restoreSavedCredentials() {
         guard !busy, !connected else { return }
         do {
-            guard let record = try credentialStore.load() else {
-                hasSavedCredentials = false
-                return
-            }
-            guard !record.username.isEmpty, !record.password.isEmpty else { throw CredentialStoreError.invalidRecord }
-            let mode: NASConnectionMode
-            if let savedQuickConnectID = record.quickConnectID {
-                guard record.vendor == .synology, record.fnID == nil, !record.allowHTTP, record.address.isEmpty,
-                      try QuickConnect.normalizedID(savedQuickConnectID) == savedQuickConnectID else {
-                    throw CredentialStoreError.invalidRecord
-                }
-                mode = .quickConnect
-            } else if let savedFNID = record.fnID {
-                guard record.vendor == .fnos, !record.allowHTTP,
-                      try fnConnectEndpoint(savedFNID).absoluteString == record.address else {
-                    throw CredentialStoreError.invalidRecord
-                }
-                mode = .fnConnect
-            } else {
-                _ = try validatedEndpoint(record.address, allowHTTP: record.allowHTTP)
-                mode = .direct
-            }
-            vendor = record.vendor
-            connectionMode = mode
-            fnID = record.fnID ?? ""
-            quickConnectID = record.quickConnectID ?? ""
-            address = mode == .direct ? record.address : ""
-            allowHTTP = record.allowHTTP
-            username = record.username
-            password = record.password
-            otp = ""
+            let records = try savedRecords()
+            savedConnections = records.map(\.connection)
+            guard let latest = records.first else { return }
+            fillLogin(using: latest.credentials, connection: latest.connection)
             rememberCredentials = true
-            hasSavedCredentials = true
         } catch {
-            password = ""
-            otp = ""
-            message = "无法恢复已保存的登录：\(error.localizedDescription)"
+            reportCredentialLoadFailure(error)
         }
+    }
+
+    private func savedRecords() throws -> [(credentials: SavedCredentials, connection: SavedConnection)] {
+        var seen = Set<SavedConnection.ID>()
+        return try credentialStore.load().compactMap { record in
+            let connection = try record.connection()
+            return seen.insert(connection.id).inserted ? (record, connection) : nil
+        }
+    }
+
+    private func fillLogin(using credentials: SavedCredentials, connection: SavedConnection) {
+        vendor = credentials.vendor
+        connectionMode = connection.mode
+        fnID = credentials.fnID ?? ""
+        quickConnectID = credentials.quickConnectID ?? ""
+        address = connection.mode == .direct ? credentials.address : ""
+        allowHTTP = credentials.allowHTTP
+        username = credentials.username
+        password = credentials.password
+        otp = ""
+        preparedSavedConnectionID = connection.id
+        loginRememberOverride = true
+    }
+
+    private func reportCredentialLoadFailure(_ error: Error) {
+        password = ""
+        otp = ""
+        message = "无法恢复已保存的登录：\(error.localizedDescription)"
     }
 
     func forgetCredentials() {
         guard !busy else { return }
+        clearLoginInputs()
+        do {
+            try credentialStore.delete()
+            savedConnections = []
+            rememberCredentials = false
+            loginRememberOverride = nil
+            message = "已忘记登录，钥匙串记录和登录输入已清除。"
+        } catch {
+            message = "登录输入已清除，但钥匙串记录删除失败：\(error.localizedDescription)。请重试忘记登录。"
+        }
+    }
+
+    private func clearLoginInputs() {
         password = ""
         otp = ""
         username = ""
@@ -614,14 +755,7 @@ final class ConnectionModel {
         fnID = ""
         quickConnectID = ""
         allowHTTP = false
-        do {
-            try credentialStore.delete()
-            hasSavedCredentials = false
-            rememberCredentials = false
-            message = "已忘记登录，钥匙串记录和登录输入已清除。"
-        } catch {
-            message = "登录输入已清除，但钥匙串记录删除失败：\(error.localizedDescription)。请重试忘记登录。"
-        }
+        preparedSavedConnectionID = nil
     }
 
     private func clearConnection() async {
@@ -638,6 +772,7 @@ final class ConnectionModel {
         connected = false
         activeVendor = nil
         activeAddress = nil
+        activeConnectionIdentity = nil
         password = ""
         otp = ""
         containers = []
@@ -677,7 +812,7 @@ func validatedEndpoint(_ text: String, allowHTTP: Bool) throws -> URL {
 
 enum ConnectionError: LocalizedError {
     case invalidEndpoint, invalidFNID, invalidConnectionMode, loginInputChanged, vendorPortalAddress
-    case disconnected, imagesUnavailable, liveLogsUnavailable
+    case disconnected, imagesUnavailable, liveLogsUnavailable, composeUnavailable
     var errorDescription: String? {
         switch self {
         case .invalidEndpoint: "请输入完整 HTTPS 地址（可含端口），不要包含账号、密码或页面路径。HTTP 必须显式开启。"
@@ -688,8 +823,24 @@ enum ConnectionError: LocalizedError {
         case .disconnected: "请先连接 NAS。"
         case .imagesUnavailable: "镜像功能尚未接入当前连接。"
         case .liveLogsUnavailable: "当前连接或容器已变更，请返回容器列表重试。"
+        case .composeUnavailable: "当前连接不支持 Compose 部署。"
         }
     }
+}
+
+struct SavedConnection: Identifiable, Equatable {
+    struct ID: Hashable {
+        let vendor: NASVendor
+        let mode: NASConnectionMode
+        let destination: String
+        let username: String
+    }
+
+    let id: ID
+    var vendor: NASVendor { id.vendor }
+    var mode: NASConnectionMode { id.mode }
+    var destination: String { id.destination }
+    var username: String { id.username }
 }
 
 struct SavedCredentials: Codable, Equatable {
@@ -700,12 +851,48 @@ struct SavedCredentials: Codable, Equatable {
     let password: String
     var fnID: String? = nil
     var quickConnectID: String? = nil
+
+    func connection(requirePassword: Bool = true) throws -> SavedConnection {
+        guard !username.isEmpty, !requirePassword || !password.isEmpty else { throw CredentialStoreError.invalidRecord }
+        let mode: NASConnectionMode
+        let destination: String
+        if let quickConnectID {
+            guard vendor == .synology, fnID == nil, !allowHTTP, address.isEmpty,
+                  try QuickConnect.normalizedID(quickConnectID) == quickConnectID else {
+                throw CredentialStoreError.invalidRecord
+            }
+            mode = .quickConnect
+            destination = quickConnectID
+        } else if let fnID {
+            guard vendor == .fnos, !allowHTTP, try fnConnectEndpoint(fnID).absoluteString == address else {
+                throw CredentialStoreError.invalidRecord
+            }
+            mode = .fnConnect
+            destination = fnID.lowercased()
+        } else {
+            let url = try validatedEndpoint(address, allowHTTP: allowHTTP)
+            guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+                throw CredentialStoreError.invalidRecord
+            }
+            components.scheme = components.scheme?.lowercased()
+            components.host = components.host?.lowercased()
+            components.path = ""
+            if (components.scheme == "https" && components.port == 443)
+                || (components.scheme == "http" && components.port == 80) {
+                components.port = nil
+            }
+            guard let canonical = components.string else { throw CredentialStoreError.invalidRecord }
+            mode = .direct
+            destination = canonical
+        }
+        return SavedConnection(id: .init(vendor: vendor, mode: mode, destination: destination, username: username))
+    }
 }
 
 @MainActor
 protocol CredentialStore {
-    func load() throws -> SavedCredentials?
-    func save(_ credentials: SavedCredentials) throws
+    func load() throws -> [SavedCredentials]
+    func save(_ credentials: [SavedCredentials]) throws
     func delete() throws
 }
 
@@ -718,21 +905,21 @@ struct KeychainCredentialStore: CredentialStore {
          kSecAttrAccount as String: "last-successful-login",
          kSecAttrSynchronizable as String: false]
     }
-    func load() throws -> SavedCredentials? {
+    func load() throws -> [SavedCredentials] {
         var request = query
         request[kSecReturnData as String] = true
         request[kSecMatchLimit as String] = kSecMatchLimitOne
         var result: CFTypeRef?
         let status = SecItemCopyMatching(request as CFDictionary, &result)
-        if status == errSecItemNotFound { return nil }
+        if status == errSecItemNotFound { return [] }
         guard status == errSecSuccess else { throw CredentialStoreError.status(status) }
-        guard let data = result as? Data,
-              let saved = try? JSONDecoder().decode(SavedCredentials.self, from: data) else {
-            throw CredentialStoreError.invalidRecord
-        }
-        return saved
+        guard let data = result as? Data else { throw CredentialStoreError.invalidRecord }
+        let decoder = JSONDecoder()
+        if let records = try? decoder.decode([SavedCredentials].self, from: data) { return records }
+        if let legacy = try? decoder.decode(SavedCredentials.self, from: data) { return [legacy] }
+        throw CredentialStoreError.invalidRecord
     }
-    func save(_ credentials: SavedCredentials) throws {
+    func save(_ credentials: [SavedCredentials]) throws {
         let data = try JSONEncoder().encode(credentials)
         let attributes: [String: Any] = [kSecValueData as String: data,
                                         kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly]

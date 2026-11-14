@@ -8,6 +8,21 @@ private let readOnlyDiscovery = #"{"success":true,"data":{"SYNO.API.Auth":{"path
 private let projectID1 = "00000000-0000-4000-8000-000000000001"
 private let projectID2 = "00000000-0000-4000-8000-000000000002"
 private let projectID3 = "00000000-0000-4000-8000-000000000003"
+private let composeFilesDiscovery = #"{"success":true,"data":{"SYNO.FileStation.List":{"path":"files.cgi","minVersion":2,"maxVersion":2,"requestFormat":"JSON"},"SYNO.FileStation.CreateFolder":{"path":"files.cgi","minVersion":2,"maxVersion":2,"requestFormat":"JSON"}}}"#
+private let composeFixtureName = "qcdocker-compose-test"
+private let composeFixtureYAML = "services:\n  probe:\n    image: busybox:1.36.1\n    command: [sleep, '60']\n"
+
+private let composePreparation = [
+    (200, composeFilesDiscovery),
+    (200, #"{"success":true,"data":{}}"#),
+    (200, #"{"success":true,"data":{"total":0,"offset":0,"files":[]}}"#),
+    (200, #"{"success":false,"error":{"code":408}}"#)
+]
+private let composeCreation = [
+    (200, #"{"success":true,"data":{"folders":[{"path":"/docker/qcdocker-compose-test","isdir":true}]}}"#),
+    (200, #"{"success":true,"data":{"total":0,"offset":0,"files":[]}}"#),
+    (200, #"{"success":true,"data":{"name":"qcdocker-compose-test","id":"\#(projectID1)"}}"#)
+]
 
 private actor ReadOnlyDSM {
     var replies: [(Int, String)]
@@ -35,6 +50,77 @@ private func formFields(_ request: URLRequest) -> [String: String] {
         let pair = $0.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
         return (String(pair[0]).removingPercentEncoding!, String(pair[1]).removingPercentEncoding!)
     })
+}
+
+@Test func synologyComposeCreatesAndStartsOnlyItsOwnProjectThenVerifiesRunningContainers() async throws {
+    let mock = ReadOnlyDSM(composePreparation + composeCreation + [
+        (200, "data: \"Started probe\\nExit Code: 0\"\n"),
+        (200, #"{"success":true,"data":{"\#(projectID1)":{"id":"\#(projectID1)","name":"qcdocker-compose-test","status":"RUNNING","containerIds":["new-container"]}}}"#),
+        (200, #"{"success":true,"data":{"containers":[{"id":"new-container","name":"project-probe","status":"running","image":"busybox:1.36.1"}]}}"#)
+    ])
+    let client = await mock.client()
+    try await client.login(username: "u", password: "p")
+    try await client.deployCompose(name: composeFixtureName, directory: "/docker", yaml: composeFixtureYAML)
+    let calls = await mock.requests.dropFirst(3)
+    let fields = calls.map(formFields)
+    #expect(fields.compactMap { $0["method"] } == ["query", "list", "list", "list", "create", "list", "create", "build_stream", "list", "list"])
+    #expect(fields[4]["folder_path"] == #"["\/docker"]"#)
+    #expect(fields[4]["force_parent"] == "false")
+    #expect(fields[6]["enable_service_portal"] == "false")
+    let quoted = try #require(fields[6]["content"])
+    #expect(try JSONDecoder().decode(String.self, from: Data(quoted.utf8)) == composeFixtureYAML)
+    #expect(fields[7]["id"] == "\"\(projectID1)\"")
+    #expect(calls.allSatisfy { $0.value(forHTTPHeaderField: "X-SYNO-TOKEN") == "test-csrf" })
+}
+
+@Test func synologyComposeRefusesExistingChildWithoutSendingMutation() async throws {
+    let replies = composePreparation.dropLast() + [(200, #"{"success":true,"data":{"total":0,"offset":0,"files":[]}}"#)]
+    let mock = ReadOnlyDSM(Array(replies))
+    let client = await mock.client()
+    try await client.login(username: "u", password: "p")
+    await #expect(throws: SynologyError.composeConflict) {
+        try await client.deployCompose(name: composeFixtureName, directory: "/docker", yaml: composeFixtureYAML)
+    }
+    let methods = await mock.requests.dropFirst(3).map(formFields).compactMap { $0["method"] }
+    #expect(methods == ["query", "list", "list", "list"])
+}
+
+@Test func synologyComposeRejectsMismatchedCreateReplyAndDoesNotStart() async throws {
+    let mock = ReadOnlyDSM(composePreparation + composeCreation.dropLast() + [
+        (200, #"{"success":true,"data":{"name":"different-project","id":"\#(projectID1)"}}"#)
+    ])
+    let client = await mock.client()
+    try await client.login(username: "u", password: "p")
+    await #expect(throws: SynologyError.composeCreationUncertain) {
+        try await client.deployCompose(name: composeFixtureName, directory: "/docker", yaml: composeFixtureYAML)
+    }
+    let methods = await mock.requests.dropFirst(3).map(formFields).compactMap { $0["method"] }
+    #expect(methods == ["query", "list", "list", "list", "create", "list", "create"])
+}
+
+@Test func synologyComposeCannotStartAnExistingProjectWithAnotherName() async throws {
+    var preparation = composePreparation
+    preparation[1] = (200, #"{"success":true,"data":{"\#(projectID1)":{"id":"\#(projectID1)","name":"unrelated","status":"STOPPED"}}}"#)
+    let mock = ReadOnlyDSM(preparation + composeCreation)
+    let client = await mock.client()
+    try await client.login(username: "u", password: "p")
+    await #expect(throws: SynologyError.composeCreationUncertain) {
+        try await client.deployCompose(name: composeFixtureName, directory: "/docker", yaml: composeFixtureYAML)
+    }
+    let methods = await mock.requests.dropFirst(3).map(formFields).compactMap { $0["method"] }
+    #expect(methods == ["query", "list", "list", "list", "create", "list", "create"])
+}
+
+@Test(arguments: ["<html>gateway error</html>", "data: \"Build requested\"", "Exit Code: 1\nExit Code: 0\n"])
+func synologyComposeUnconfirmedStreamNeverRetriesOrReportsRunning(body: String) async throws {
+    let mock = ReadOnlyDSM(composePreparation + composeCreation + [(200, body)])
+    let client = await mock.client()
+    try await client.login(username: "u", password: "p")
+    await #expect(throws: SynologyError.composeStartUncertain) {
+        try await client.deployCompose(name: composeFixtureName, directory: "/docker", yaml: composeFixtureYAML)
+    }
+    let methods = await mock.requests.dropFirst(3).map(formFields).compactMap { $0["method"] }
+    #expect(methods == ["query", "list", "list", "list", "create", "list", "create", "build_stream"])
 }
 
 @Test func readOnlyRequestsUseDiscoveryJSONEncodingAndCSRF() async throws {

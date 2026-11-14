@@ -635,7 +635,7 @@ private struct ContainerSummaryRow: View {
 }
 
 extension ManagedContainer {
-    var stateColor: Color { ContainerStateLabel(state: state).color }
+    @MainActor var stateColor: Color { ContainerStateLabel(state: state).color }
 }
 
 struct ContainerStateLabel: View {

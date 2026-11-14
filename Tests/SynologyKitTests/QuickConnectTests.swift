@@ -3,6 +3,37 @@ import Testing
 @testable import SynologyKit
 
 struct QuickConnectTests {
+    @Test func boundsComposeStreamThroughTheSameQuickConnectRelay() async throws {
+        let discovery = QuickConnectReplies([
+            #"[{"errno":0,"env":{"control_host":"usc.quickconnect.to"}}]"#,
+            #"[{"errno":0,"env":{"relay_region":"us5"}}]"#
+        ])
+        let relay = QuickConnectReplies([
+            "ok",
+            #"{"success":true,"data":{"SYNO.API.Auth":{"path":"auth.cgi","minVersion":1,"maxVersion":7}}}"#,
+            #"{"success":true,"data":{"sid":"fixture-session","synotoken":"fixture-token"}}"#,
+            #"{"success":true,"data":{"SYNO.Docker.Project":{"path":"entry.cgi","minVersion":1,"maxVersion":1,"requestFormat":"JSON"},"SYNO.Docker.Container":{"path":"entry.cgi","minVersion":1,"maxVersion":1}}}"#,
+            #"{"success":true,"data":{"SYNO.FileStation.List":{"path":"entry.cgi","minVersion":2,"maxVersion":2,"requestFormat":"JSON"},"SYNO.FileStation.CreateFolder":{"path":"entry.cgi","minVersion":2,"maxVersion":2,"requestFormat":"JSON"}}}"#,
+            #"{"success":true,"data":{}}"#,
+            #"{"success":true,"data":{"total":0,"offset":0,"files":[]}}"#,
+            #"{"success":false,"error":{"code":408}}"#,
+            #"{"success":true,"data":{"folders":[{"path":"/docker/new-project","isdir":true}]}}"#,
+            #"{"success":true,"data":{"total":0,"offset":0,"files":[]}}"#,
+            #"{"success":true,"data":{"name":"new-project","id":"00000000-0000-4000-8000-000000000001"}}"#,
+            "Exit Code: 1"
+        ])
+        let client = try await QuickConnect.client(for: "test", discovery: discovery.send, relay: relay.send)
+        try await client.login(username: "user", password: "password")
+        await #expect(throws: SynologyError.composeBuildFailed(1)) {
+            try await client.deployCompose(name: "new-project", directory: "/docker", yaml: "services: {}")
+        }
+        #expect(await relay.limits.last == SynologyClient.maximumComposeResponseBytes)
+        let request = try #require(await relay.requests.last)
+        #expect(request.url?.host == "test.us5.quickconnect.to")
+        #expect(request.value(forHTTPHeaderField: "X-SYNO-TOKEN") == "fixture-token")
+        #expect(request.value(forHTTPHeaderField: "Origin") == "https://test.us5.quickconnect.to")
+    }
+
     @Test func normalizesValidIDAndRejectsOtherURLComponents() throws {
         #expect(try QuickConnect.normalizedID("  My-NAS-01\n") == "my-nas-01")
         for input in ["", "1nas", "nas-", "-nas", "nas.test", "nas/name", "nas@other",
@@ -152,11 +183,13 @@ struct QuickConnectTests {
 private actor QuickConnectReplies {
     private var replies: [String]
     private(set) var requests: [URLRequest] = []
+    private(set) var limits: [Int?] = []
 
     init(_ replies: [String]) { self.replies = replies }
 
     func send(_ request: URLRequest, limit: Int?) async throws -> (Data, HTTPURLResponse) {
         requests.append(request)
+        limits.append(limit)
         let url = try #require(request.url)
         _ = try #require(replies.first)
         let response = try #require(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil))

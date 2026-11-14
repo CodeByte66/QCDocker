@@ -10,19 +10,19 @@ struct ConnectionView: View {
     var body: some View {
         TabView(selection: $selection) {
             NavigationStack { DeviceHomeView(model: model) { showsComposeDraft = true } }
-                .id(model.connected)
+                .id(model.connectionID)
                 .tabItem { Label("设备", systemImage: "externaldrive.connected.to.line.below") }
                 .tag(AppTab.devices)
             NavigationStack { ContainerListView(model: model) }
-                .id(model.connected)
+                .id(model.connectionID)
                 .tabItem { Label("容器", systemImage: "shippingbox") }
                 .tag(AppTab.containers)
             NavigationStack { ProjectListView(model: model) { showsComposeDraft = true } }
-                .id(model.connected)
+                .id(model.connectionID)
                 .tabItem { Label("项目", systemImage: "square.stack.3d.up") }
                 .tag(AppTab.projects)
             NavigationStack { ImageHomeView(model: model) }
-                .id(model.connected)
+                .id(model.connectionID)
                 .tabItem { Label("镜像", systemImage: "cube.box") }
                 .tag(AppTab.images)
             NavigationStack { AppSettingsView(model: model) }
@@ -31,7 +31,7 @@ struct ConnectionView: View {
         }
         .tint(.teal)
         .sheet(isPresented: $showsComposeDraft) {
-            ComposeDraftView(draft: $composeDraft)
+            ComposeDraftView(model: model, draft: $composeDraft)
         }
         .onChange(of: model.connected) { _, connected in
             if !connected { selection = .devices }

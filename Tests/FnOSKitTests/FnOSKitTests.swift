@@ -271,7 +271,15 @@ actor SimulatedNAS: FnOSTransport {
         #expect(message == FnOSClient.signedMessage(unsigned, secret: secret))
         let fields = try #require(JSONSerialization.jsonObject(with: unsigned) as? [String: Any])
         let method = fields["req"] as? String ?? ""
-        #expect(collecting == (method == "appcgi.dockermgr.containerList" ? .containers : method == "appcgi.dockermgr.imageList" ? .images : nil))
+        let expectedStream: FnOSListStream?
+        switch method {
+        case "appcgi.dockermgr.containerList": expectedStream = .containers
+        case "appcgi.dockermgr.imageList": expectedStream = .images
+        case "appcgi.dockermgr.composeBuild", "file.download": expectedStream = .composeAction
+        case "file.ls": expectedStream = .files
+        default: expectedStream = nil
+        }
+        #expect(collecting == expectedStream)
         signedMethods.append(method)
         signedRequests.append(unsigned)
         if var responses = imageResponses[method] {
