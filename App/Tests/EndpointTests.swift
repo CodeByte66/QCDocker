@@ -301,6 +301,35 @@ final class ConnectionLifecycleTests: XCTestCase {
         XCTAssertEqual(entry.displayedText.count, 2_000)
     }
 
+    func testLogExportUsesVisibleSearchAndStreamOrder() {
+        let visibleText = "服务 READY " + String(repeating: "字", count: ContainerLogEntry.displayedTextLimit - "服务 READY ".count)
+        let entries = [
+            ContainerLogEntry(created: "new", stream: "stderr", text: visibleText + "HIDDEN"),
+            ContainerLogEntry(created: "middle", stream: "stdout", text: "READY"),
+            ContainerLogEntry(created: "old", stream: "STDERR", text: "ready"),
+            ContainerLogEntry(created: "older", stream: "stderr", text: "waiting")
+        ]
+        var history = ContainerLogHistory()
+        history.merge(ContainerLogResult(logs: entries, total: 8), offset: 0)
+
+        let indices = history.visibleIndices(searchText: " ready ", streamFilter: .stderr)
+        XCTAssertEqual(indices, [0, 2])
+        let export = ContainerLogExport(entries: indices.map { history.entries[$0] }, includesMetadata: true)
+        XCTAssertEqual(export.data, Data("new · stderr  \(visibleText)\nold · STDERR  ready\n".utf8))
+        XCTAssertTrue(history.visibleIndices(searchText: "HIDDEN", streamFilter: .all).isEmpty)
+    }
+
+    func testLiveLogExportFreezesNewestFirstTextWithEmptyRows() {
+        var history = ContainerLogHistory(isLive: true)
+        history.appendLiveLines(["初始", "", "新增"])
+        let indices = history.visibleIndices(searchText: "", streamFilter: .all)
+        XCTAssertEqual(indices, [2, 1, 0])
+        let export = ContainerLogExport(entries: indices.map { history.entries[$0] }, includesMetadata: false)
+
+        history.appendLiveLines(["后来"])
+        XCTAssertEqual(export.data, Data("新增\n（空日志行）\n初始\n".utf8))
+    }
+
     func testLogPaginationUsesRawOffsetAndBoundsRequests() async {
         let entry = ContainerLogEntry(created: "time", stream: "stdout", text: "log")
         let client = FakeConnectionClient(logEntries: [container.name: Array(repeating: entry, count: 501)])

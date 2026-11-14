@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 import QCCore
 import SynologyKit
 import FnOSKit
@@ -306,6 +307,9 @@ struct ContainerLogView: View {
     @State private var pendingRequest: Request?
     @State private var liveRequest: UUID?
     @State private var liveStatus: String?
+    @State private var exportDocument: ContainerLogExport?
+    @State private var showsExporter = false
+    @State private var showsExportError = false
 
     private struct Request: Equatable {
         let id = UUID()
@@ -412,6 +416,18 @@ struct ContainerLogView: View {
         .onChange(of: scenePhase) { _, phase in
             if phase == .background { stopLiveLogs() }
         }
+        .fileExporter(isPresented: $showsExporter, document: exportDocument, contentTypes: [.utf8PlainText],
+                      defaultFilename: "container-logs") { result in
+            exportDocument = nil
+            if case .failure = result { showsExportError = true }
+        } onCancellation: {
+            exportDocument = nil
+        }
+        .alert("无法保存日志", isPresented: $showsExportError) {
+            Button("好", role: .cancel) {}
+        } message: {
+            Text("请检查所选位置后重试。")
+        }
         .onDisappear(perform: resetHistory)
     }
 
@@ -454,14 +470,13 @@ struct ContainerLogView: View {
         liveStatus = nil
         searchText = ""
         streamFilter = .all
+        showsExporter = false
+        exportDocument = nil
     }
 
     @ViewBuilder
     private func logEntries(_ history: ContainerLogHistory) -> some View {
-        let matches = history.entries.enumerated().filter { _, entry in
-            streamFilter.includes(entry.stream) && entry.matchesLogText(searchText)
-        }
-        let displayedRows = history.isLive ? Array(matches.reversed()) : matches
+        let indices = history.visibleIndices(searchText: searchText, streamFilter: streamFilter)
         Section {
             LabeledContent("已加载", value: "\(history.entries.count) 条")
                 .accessibilityIdentifier("containerLogEntries")
@@ -479,14 +494,23 @@ struct ContainerLogView: View {
                       systemImage: "ellipsis")
                     .font(.footnote).foregroundStyle(.secondary)
             }
+            Button {
+                exportDocument = ContainerLogExport(entries: indices.map { history.entries[$0] },
+                                                    includesMetadata: history.total != nil)
+                showsExporter = true
+            } label: {
+                Label("导出当前日志", systemImage: "square.and.arrow.up")
+            }
+            .disabled(indices.isEmpty)
+            .accessibilityIdentifier("exportCurrentContainerLogs")
         }
         Section("日志内容") {
             if history.entries.isEmpty {
                 ContentUnavailableView("暂无日志", systemImage: "text.alignleft")
-            } else if matches.isEmpty {
+            } else if indices.isEmpty {
                 ContentUnavailableView("已加载日志中没有匹配项", systemImage: "magnifyingglass")
             }
-            ForEach(displayedRows.map { LogRow(id: history.firstEntryIndex + $0.offset, entry: $0.element) }) { row in
+            ForEach(indices.map { LogRow(id: history.firstEntryIndex + $0, entry: history.entries[$0]) }) { row in
                 let entry = row.entry
                 VStack(alignment: .leading, spacing: 8) {
                     if history.total != nil {
@@ -495,7 +519,7 @@ struct ContainerLogView: View {
                             .foregroundStyle(entry.stream.lowercased() == "stderr" ? Color.orange : Color.secondary)
                             .textSelection(.enabled)
                     }
-                    Text(entry.text.isEmpty ? "（空日志行）" : entry.displayedText)
+                    Text(entry.presentedText)
                         .font(.system(.caption, design: .monospaced))
                         .textSelection(.enabled)
                     if entry.text.count > ContainerLogEntry.displayedTextLimit {
@@ -552,6 +576,14 @@ struct ContainerLogHistory {
         return !reachedEnd && entries.count < min(total, ConnectionModel.logHistoryLimit)
     }
 
+    func visibleIndices(searchText: String, streamFilter: ContainerLogStreamFilter) -> [Int] {
+        let indices = entries.indices.filter { index in
+            let entry = entries[index]
+            return streamFilter.includes(entry.stream) && entry.matchesLogText(searchText)
+        }
+        return isLive ? Array(indices.reversed()) : indices
+    }
+
     mutating func merge(_ page: ContainerLogResult, offset: Int) {
         guard offset == 0 || (hasOlder && offset == entries.count) else { return }
         if offset == 0 {
@@ -587,6 +619,30 @@ struct ContainerLogHistory {
     }
 }
 
+struct ContainerLogExport: FileDocument {
+    static let readableContentTypes: [UTType] = [.utf8PlainText]
+    let data: Data
+
+    init(entries: [ContainerLogEntry], includesMetadata: Bool) {
+        let text = entries.map { entry in
+            let prefix = includesMetadata ? "\(entry.created) · \(entry.stream)  " : ""
+            return prefix + entry.presentedText + "\n"
+        }.joined()
+        data = Data(text.utf8)
+    }
+
+    init(configuration: ReadConfiguration) throws {
+        guard let data = configuration.file.regularFileContents else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        self.data = data
+    }
+
+    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
+        FileWrapper(regularFileWithContents: data)
+    }
+}
+
 enum ContainerLogStreamFilter: String, CaseIterable {
     case all = "全部"
     case stdout = "stdout"
@@ -607,6 +663,7 @@ extension ContainerLogEntry {
     static let displayedTextLimit = 2_000
 
     var displayedText: String { String(text.prefix(Self.displayedTextLimit)) }
+    var presentedText: String { text.isEmpty ? "（空日志行）" : displayedText }
 
     func matchesLogText(_ searchText: String) -> Bool {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
